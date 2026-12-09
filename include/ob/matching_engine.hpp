@@ -114,6 +114,9 @@ class MatchingEngine {
   // Same events as a cancel followed by a new order, but the order keeps its pool slot. An
   // invalid request is rejected under new_id and leaves the original order alone.
   OB_INLINE void replace(OrderId id, OrderId new_id, Px px, Qty qty) noexcept {
+    store_->ids.prefetch(new_id);
+    ladder_[0].prefetch(px);  // the side is not known until the order has been read
+    ladder_[1].prefetch(px);
     const Slot s = lookup(id);
     if (OB_UNLIKELY(s == kNil)) return reject(id, Side::Buy, px, qty, Reason::UnknownId);
     Order& o = store_->pool[s];

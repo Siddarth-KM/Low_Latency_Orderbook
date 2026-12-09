@@ -23,18 +23,19 @@ struct LadderConfig {
   std::uint32_t levels = 65536;  // power of two, 64 .. 262144
 };
 
-class Ladder {
+class alignas(64) Ladder {
  public:
   // high_first: the best price is the highest (bids, sell stops) rather than the lowest.
   Ladder(OrderPool& pool, const LadderConfig& cfg, Px reference, bool high_first)
-      : pool_(&pool),
-        levels_(cfg.levels),
+      : order_(&pool[0]),
+        inv_(((1ull << 40) + static_cast<std::uint32_t>(cfg.tick) - 1) / static_cast<std::uint32_t>(cfg.tick)),
         mirror_(high_first ? -1 : 0),
-        bits_(cfg.levels),
-        n_(cfg.levels),
         tick_(static_cast<std::uint32_t>(cfg.tick)),
         span_(cfg.levels * static_cast<std::uint32_t>(cfg.tick)),
-        inv_(((1ull << 40) + tick_ - 1) / tick_) {
+        n_(cfg.levels),
+        bits_(cfg.levels),
+        buffer_(cfg.levels) {
+    levels_ = buffer_.data();
     assert(cfg.tick > 0 && std::has_single_bit(cfg.levels));
     assert(std::uint64_t{cfg.levels} * tick_ < (1ull << 26));
     set_base(key_of(reference));
@@ -48,11 +49,17 @@ class Ladder {
   const Level& best_level() const noexcept { return *best_level_; }
   std::uint64_t recentres() const noexcept { return recentres_; }
   std::size_t far_levels() const noexcept { return far_.size(); }
-  void prefault() noexcept { levels_.prefault(); }
+  void prefault() noexcept { buffer_.prefault(); }
+
+  // Starts loading the level at px, for callers that know the price before they know the order.
+  OB_INLINE void prefetch(Px px) const noexcept {
+    std::uint32_t i;
+    if (OB_LIKELY(index_of(key_of(px), i))) __builtin_prefetch(&levels_[i], 1, 3);
+  }
 
   // Appends an order to the back of its price level. False if the level would overflow.
   OB_INLINE bool push(Slot s) noexcept {
-    Order& o = (*pool_)[s];
+    Order& o = order_[s];
     const Px key = key_of(o.px);
     std::uint32_t i;
     Level* lv;
@@ -69,7 +76,7 @@ class Ladder {
     const Slot tail = lv->tail;
     o.prev = tail;
     o.next = kNil;
-    (*pool_)[tail].next = s;  // an empty level links through the unused slot 0
+    order_[tail].next = s;  // an empty level links through the unused slot 0
     lv->head = pick(tail == kNil, s, lv->head);
     lv->tail = s;
     ++lv->count;
@@ -81,21 +88,29 @@ class Ladder {
 
   // Unlinks an order from anywhere in its queue. The pool slot stays allocated.
   OB_INLINE void unlink(Slot s) noexcept {
-    const Order& o = (*pool_)[s];
+    const Order& o = order_[s];
     const Px key = key_of(o.px);
     const Slot prev = o.prev, next = o.next;
-    Level& lv = level_at(key);
+    std::uint32_t i = 0;
+    const bool inside = OB_LIKELY(index_of(key, i));
+    Level& lv = inside ? levels_[i] : far_.find(key)->second;
     lv.qty -= o.qty;
-    (*pool_)[prev].next = next;
-    (*pool_)[next].prev = prev;
+    order_[prev].next = next;
+    order_[next].prev = prev;
     lv.head = pick(prev == kNil, next, lv.head);
     lv.tail = pick(next == kNil, prev, lv.tail);
-    if (--lv.count == 0) drop_level(key);
+    const bool emptied = --lv.count == 0;
+    if (OB_LIKELY(inside)) {
+      if (emptied) bits_.clear(i);
+      if (emptied & (key == best_)) next_best(i);
+    } else if (emptied) {
+      drop_far(key);
+    }
   }
 
   // Reduces open quantity in place, keeping queue priority. Precondition: by < open qty.
   OB_INLINE void reduce(Slot s, Qty by) noexcept {
-    Order& o = (*pool_)[s];
+    Order& o = order_[s];
     o.qty -= by;
     level_at(key_of(o.px)).qty -= by;
   }
@@ -103,12 +118,12 @@ class Ladder {
   // Removes the front order of the best level. Cheaper than unlink(): no lookup needed.
   OB_INLINE void pop_best_front() noexcept {
     Level& lv = *best_level_;
-    const Order& o = (*pool_)[lv.head];
+    const Order& o = order_[lv.head];
     const Slot next = o.next;
     lv.qty -= o.qty;
     lv.head = next;
     lv.tail = pick(next == kNil, kNil, lv.tail);
-    (*pool_)[next].prev = kNil;
+    order_[next].prev = kNil;
     if (--lv.count == 0) drop_level(best_);
   }
 
@@ -192,8 +207,8 @@ class Ladder {
       std::uint64_t q = 0;
       std::uint32_t c = 0;
       Slot prev = kNil;
-      for (Slot s = lv.head; s != kNil; s = (*pool_)[s].next) {
-        const Order& o = (*pool_)[s];
+      for (Slot s = lv.head; s != kNil; s = order_[s].next) {
+        const Order& o = order_[s];
         ok &= o.px == px && o.prev == prev && o.qty != 0;
         q += o.qty;
         ++c;
@@ -251,14 +266,18 @@ class Ladder {
     std::uint32_t i;
     if (OB_LIKELY(index_of(key, i))) {
       bits_.clear(i);
-      if (key != best_) return;
-      const std::int32_t nx = bits_.next_above(i);
-      best_ = nx >= 0 ? key_at(static_cast<std::uint32_t>(nx)) : kNone;
-      best_level_ = nx >= 0 ? &levels_[static_cast<std::uint32_t>(nx)] : nullptr;
-      if (OB_UNLIKELY(far_best_ < best_)) use_far_best();
+      if (key == best_) next_best(i);
     } else {
       drop_far(key);
     }
+  }
+
+  // The best level was at index i and has just emptied.
+  OB_INLINE void next_best(std::uint32_t i) noexcept {
+    const std::int32_t nx = bits_.next_above(i);
+    best_ = nx >= 0 ? key_at(static_cast<std::uint32_t>(nx)) : kNone;
+    best_level_ = nx >= 0 ? &levels_[static_cast<std::uint32_t>(nx)] : nullptr;
+    if (OB_UNLIKELY(far_best_ < best_)) use_far_best();
   }
 
   OB_NOINLINE void use_far_best() noexcept {
@@ -338,18 +357,19 @@ class Ladder {
   }
 
   // Hot members first, so that one operation touches as few lines as possible.
-  OrderPool* pool_;
-  PageBuffer<Level> levels_;
+  Order* order_;  // the pool's nodes
+  Level* levels_;
   Level* best_level_ = nullptr;
+  std::uint64_t inv_;
   Px best_ = kNone;  // a key, like base_ and far_best_
   Px mirror_;        // 0, or -1 to negate
   Px base_ = 0;
   Px far_best_ = kNone;
-  Bitmap bits_;
-  std::uint32_t n_;
   std::uint32_t tick_;
   std::uint32_t span_;
-  std::uint64_t inv_;
+  std::uint32_t n_;
+  Bitmap bits_;
+  PageBuffer<Level> buffer_;
   std::map<Px, Level> far_;
   std::uint64_t recentres_ = 0;
 };

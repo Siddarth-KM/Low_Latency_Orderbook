@@ -81,7 +81,7 @@ class TieredIdMap {
   static constexpr unsigned kQueue = 8;
 
  public:
-  static constexpr std::uint32_t kDefaultHotSets = 8192;  // 512 KB, 81,920 orders
+  static constexpr std::uint32_t kDefaultHotSets = 4096;  // 256 KB, 40,960 orders
 
   // The map reads ids from `pool`: an order must be in its slot before insert(), and must stay
   // there until it has been erased.

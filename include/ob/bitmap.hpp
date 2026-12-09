@@ -27,6 +27,15 @@ class Bitmap {
       if ((l1_[i >> 12] &= ~bit(i >> 6)) == 0) l2_ &= ~bit(i >> 12);
   }
 
+  // clear(i) if c, with no branch on c.
+  OB_INLINE void clear_if(std::uint32_t i, bool c) noexcept {
+    const std::uint64_t a = l0_[i >> 6] & ~(std::uint64_t{c} << (i & 63));
+    l0_[i >> 6] = a;
+    const std::uint64_t b = l1_[i >> 12] & ~(std::uint64_t{a == 0} << (i >> 6 & 63));
+    l1_[i >> 12] = b;
+    l2_ &= ~(std::uint64_t{b == 0} << (i >> 12));
+  }
+
   bool test(std::uint32_t i) const noexcept { return (l0_[i >> 6] & bit(i)) != 0; }
   bool empty() const noexcept { return l2_ == 0; }
 
@@ -76,9 +85,9 @@ class Bitmap {
     return join(w, top(l0_[w]));
   }
 
+  std::uint64_t l2_ = 0;
   PageBuffer<std::uint64_t> l0_;
   std::uint64_t l1_[64] = {};
-  std::uint64_t l2_ = 0;
 };
 
 }  // namespace ob
