@@ -84,7 +84,7 @@ TEST(Simd, SumsAgreeWithScalarForEveryLengthAndLargeValues) {
     for (std::size_t n = 0; n + off <= 280; ++n) {
       const auto want = simd::sum_qty_scalar(&lv[off], n);
 #if defined(__AVX2__)
-      if (off % 2 == 0) { ASSERT_EQ(simd::sum_qty_avx2(&lv[off], n), want) << n; }
+      ASSERT_EQ(simd::sum_qty_avx2(&lv[off], n), want) << n;
 #endif
 #if defined(__AVX512F__)
       ASSERT_EQ(simd::sum_qty_avx512(&lv[off], n), want) << n;

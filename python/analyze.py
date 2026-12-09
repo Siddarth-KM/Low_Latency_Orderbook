@@ -212,6 +212,8 @@ def main():
               "Ten simulated sessions, no market maker and no stop orders, so only calibrated flow is judged.", "",
               "| Measure | " + " | ".join(data) + " |", "|---|---|---|---|"]
     rows = [("Mean spread, ticks", lambda d: f"{d['spread']:.2f}"),
+            ("Time at a 1-tick spread", lambda d: f"{d['spread_pmf'][0]:.0%}"),
+            ("Time at 5 ticks or wider", lambda d: f"{1 - d['spread_pmf'][:4].sum():.0%}"),
             ("Shares within 10 ticks, per side", lambda d: f"{d['depth']:,.0f}"),
             ("Aggressive orders per second", lambda d: f"{d['rate']:.2f}"),
             ("Volatility at 1 s, cents per √s", lambda d: f"{d['vol'][0]:.2f}"),

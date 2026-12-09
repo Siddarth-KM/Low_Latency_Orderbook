@@ -67,6 +67,10 @@ add_executable(itch_filter apps/itch_filter.cpp)
 target_link_libraries(itch_filter PRIVATE ob zlibstatic)
 target_include_directories(itch_filter SYSTEM PRIVATE ${zlib-ng_BINARY_DIR} ${zlib-ng_SOURCE_DIR})
 
+add_executable(itch_stress apps/itch_stress.cpp)
+target_link_libraries(itch_stress PRIVATE ob zlibstatic)
+target_include_directories(itch_stress SYSTEM PRIVATE ${zlib-ng_BINARY_DIR} ${zlib-ng_SOURCE_DIR})
+
 add_executable(itch_replay apps/itch_replay.cpp)
 target_link_libraries(itch_replay PRIVATE ob)
 
@@ -78,6 +82,11 @@ target_link_libraries(simulate PRIVATE ob)
 
 add_executable(bench_latency apps/bench_latency.cpp)
 target_link_libraries(bench_latency PRIVATE ob)
+
+if(OB_ARCH MATCHES "znver[45]")  # compares AVX-512 with AVX2 and scalar, so it needs all three
+  add_executable(bench_simd apps/bench_simd.cpp)
+  target_link_libraries(bench_simd PRIVATE ob)
+endif()
 
 enable_testing()
 include(GoogleTest)

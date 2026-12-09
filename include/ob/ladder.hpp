@@ -110,7 +110,7 @@ class Ladder {
   }
 
   // True if at least `want` shares rest at prices equal to or better than `limit`.
-  template <SimdLevel kSimd = kBestSimd>
+  template <SimdLevel kSimd = kSumSimd>
   bool can_fill(Px limit, Qty want) const noexcept {
     if (empty() || better(limit, best_)) return false;
     std::uint64_t have = best_level_->qty;
@@ -162,7 +162,7 @@ class Ladder {
 
   // Shares resting within `ticks` ticks of the best price (inclusive of the best level).
   // Window levels only; far-away orders are never near the best price in practice.
-  template <SimdLevel kSimd = kBestSimd>
+  template <SimdLevel kSimd = kSumSimd>
   std::uint64_t depth(std::uint32_t ticks) const noexcept {
     std::uint32_t i;
     if (empty() || !index_of(best_, i)) return 0;

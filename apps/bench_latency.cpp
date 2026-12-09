@@ -1,6 +1,6 @@
 // Per-operation latency of the matching engine.
 //   bench_latency [--itch file] [--ops N] [--runs N] [--gap-ns N] [--evict-kb N]
-//                 [--cycles] [--large-pages] [--core N] [--csv prefix] [--require-ac]
+//                 [--cycles] [--large-pages] [--core N] [--locate N] [--hot-sets N] [--csv prefix] [--require-ac]
 //
 // Workload "replay": every engine call implied by a real ITCH day. Pre-market builds the book
 //   untimed; regular hours are timed.
@@ -30,6 +30,7 @@ struct Options {
   std::uint64_t ops = 0;
   int runs = 3, core = -1;
   std::uint64_t gap_ns = 0, evict_kb = 0;
+  int locate = -1;  // replay one symbol only
   std::uint32_t hot_sets = IdMap::kDefaultHotSets;
   bool cycles = false, large = false, require_ac = false;
 };
@@ -65,6 +66,7 @@ Workload load_replay(const Options& o) {
   chk->trace = &w.ops;
   itch::parse(file.data(), file.data() + file.size(), *chk);
   chk->finish();
+  if (o.locate >= 0) std::erase_if(w.ops, [&](const Op& op) { return int(op.symbol) != o.locate; });
   while (w.warm < w.ops.size() && w.ops[w.warm].phase == itch::kPre) ++w.warm;
   std::size_t end = w.warm;
   while (end < w.ops.size() && w.ops[end].phase != itch::kPost) ++end;
@@ -289,6 +291,7 @@ void run_workload(const Workload& w, const Options& o, double ghz) {
     std::printf("  aggressive orders: %.2f fills each, %.1f per fill\n", double(total.fills) / double(total.by[kAggress].count()),
                 double(total.fill_ticks) / unit / double(total.fills));
   std::sort(p99.begin(), p99.end());
+  if (!o.cycles) std::printf("  within 100 ns: %.2f%% of operations (timer included)\n", 100 * total.all.fraction_within(100 * ghz));
   std::printf("  p99 over %d runs: median %.1f, worst %.1f\n", o.runs, p99[p99.size() / 2], p99.back());
   if (!o.gap_ns && !o.evict_kb) {
     std::vector<double> m;
@@ -327,6 +330,7 @@ int main(int argc, char** argv) try {
     else if (a == "--ops") o.ops = std::strtoull(val(), nullptr, 10);
     else if (a == "--runs") o.runs = std::max(1, std::atoi(val()));
     else if (a == "--core") o.core = std::atoi(val());
+    else if (a == "--locate") o.locate = std::atoi(val());
     else if (a == "--hot-sets") o.hot_sets = std::uint32_t(std::atoi(val()));
     else if (a == "--gap-ns") o.gap_ns = std::strtoull(val(), nullptr, 10);
     else if (a == "--evict-kb") o.evict_kb = std::strtoull(val(), nullptr, 10);
@@ -354,8 +358,8 @@ int main(int argc, char** argv) try {
     empty.add((o.cycles ? aperf() : tsc_end()) - t0);
   }
   const double unit = o.cycles ? 1.0 : ghz;
-  std::printf("cpu %d (class %d of %d), TSC %.3f GHz, SIMD level %d, large pages %s\n", cpu.logical, cpu.efficiency_class,
-              cpu.max_class, ghz, int(kBestSimd), g_use_large_pages ? "on" : "off");
+  std::printf("cpu %d (class %d of %d), TSC %.3f GHz, large pages %s\n", cpu.logical, cpu.efficiency_class,
+              cpu.max_class, ghz, g_use_large_pages ? "on" : "off");
   std::printf("timer overhead included in every figure: p50 %.1f, p99 %.1f %s\n", double(empty.percentile(.5)) / unit,
               double(empty.percentile(.99)) / unit, o.cycles ? "cycles" : "ns");
   for (const Workload& w : work) run_workload(w, o, ghz);

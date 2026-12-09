@@ -33,8 +33,9 @@ class BookBuilder {
  public:
   BookBuilder(std::uint32_t max_orders, const ob::LadderConfig& cfg) : store_(max_orders), cfg_(cfg), books_(65536) {}
 
-  void add_symbol(std::uint16_t loc) {
-    if (!books_[loc]) books_[loc] = std::make_unique<Book>(store_, cfg_);
+  void add_symbol(std::uint16_t loc) { add_symbol(loc, cfg_); }
+  void add_symbol(std::uint16_t loc, const ob::LadderConfig& cfg) {
+    if (!books_[loc]) books_[loc] = std::make_unique<Book>(store_, cfg);
   }
   Book* book(std::uint16_t loc) noexcept { return books_[loc].get(); }
   ob::OrderStore& store() noexcept { return store_; }

@@ -16,14 +16,15 @@ namespace ob {
 
 enum class SimdLevel { Scalar, Avx2, Avx512 };
 
-#if defined(OB_FORCE_SCALAR)
-inline constexpr SimdLevel kBestSimd = SimdLevel::Scalar;
-#elif defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
-inline constexpr SimdLevel kBestSimd = SimdLevel::Avx512;
-#elif defined(__AVX2__)
-inline constexpr SimdLevel kBestSimd = SimdLevel::Avx2;
+// Defaults follow bench_simd on Zen 5 (see docs/BENCHMARKS.md), not the widest vector on offer.
+// Five-way id matching: the compiler's scalar code ties with both vector versions.
+inline constexpr SimdLevel kMapSimd = SimdLevel::Scalar;
+// Level quantity sums: AVX2 beats scalar by up to 1.7x. AVX-512 is slower than AVX2 because
+// 64-byte loads that start on an arbitrary 16-byte level usually straddle two cache lines.
+#if defined(__AVX2__)
+inline constexpr SimdLevel kSumSimd = SimdLevel::Avx2;
 #else
-inline constexpr SimdLevel kBestSimd = SimdLevel::Scalar;
+inline constexpr SimdLevel kSumSimd = SimdLevel::Scalar;
 #endif
 
 // Bitmask of which of the five ids at the start of a 64-byte-aligned line equal `id`.
@@ -50,7 +51,7 @@ OB_INLINE unsigned match_ids(const OrderId (&key)[kWays], OrderId id) noexcept {
   return m;
 }
 
-template <SimdLevel kSimd = kBestSimd>
+template <SimdLevel kSimd = kMapSimd>
 class BasicIdMap {
   static constexpr unsigned kWays = 5;
 
@@ -130,7 +131,7 @@ class BasicIdMap {
 // insert misses cache. Here new orders go into a small set-associative tier that fits in L2.
 // When a set is full its lowest (oldest) id is demoted to the big table. The demotion is
 // queued behind a prefetch, so its cache miss overlaps later work instead of stalling this one.
-template <SimdLevel kSimd = kBestSimd>
+template <SimdLevel kSimd = kMapSimd>
 class TieredIdMap {
   static constexpr unsigned kWays = 5;
   static constexpr unsigned kQueue = 8;

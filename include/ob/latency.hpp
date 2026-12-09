@@ -36,6 +36,12 @@ class LatencyHistogram {
     std::sort(v.begin(), v.end());
     return v[std::size_t(want - seen - 1)];
   }
+  // Fraction of samples that took at most `ticks`.
+  double fraction_within(double ticks) const {
+    std::uint64_t seen = 0;
+    for (std::size_t i = 0; i < bins_.size() && double(i) <= ticks; ++i) seen += bins_[i];
+    return n_ ? double(seen) / double(n_) : 0;
+  }
   const std::vector<std::uint64_t>& bins() const { return bins_; }
   const std::vector<std::uint64_t>& overflow() const { return over_; }
 
