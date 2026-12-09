@@ -81,7 +81,7 @@ void run(const Regime& r, std::uint64_t ops, std::uint64_t seed) {
   cfg.book = {r.tick, r.levels};
   cfg.stops = {r.tick, r.levels};
   cfg.reference = r.tick * 10'000;
-  OrderStore store(100'000);
+  OrderStore store(100'000, 64);  // a tiny hot tier, so demotion and cold lookups are constantly exercised
   std::vector<Event> got;
   VecSink sink{&got};
   auto eng = std::make_unique<MatchingEngine<VecSink>>(store, sink, cfg);

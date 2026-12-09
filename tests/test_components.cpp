@@ -31,12 +31,16 @@ TEST(Bitmap, MatchesStdSetAtEverySize) {
 
 template <class T>
 class IdMapTest : public ::testing::Test {};
-using Maps = ::testing::Types<BasicIdMap<SimdLevel::Scalar>
+template <SimdLevel L>
+struct SmallTiered : TieredIdMap<L> {
+  explicit SmallTiered(std::uint32_t n) : TieredIdMap<L>(n, 16) {}
+};
+using Maps = ::testing::Types<BasicIdMap<SimdLevel::Scalar>, SmallTiered<SimdLevel::Scalar>
 #if defined(__AVX2__)
-                              , BasicIdMap<SimdLevel::Avx2>
+                              , BasicIdMap<SimdLevel::Avx2>, SmallTiered<SimdLevel::Avx2>
 #endif
 #if defined(__AVX512F__)
-                              , BasicIdMap<SimdLevel::Avx512>
+                              , BasicIdMap<SimdLevel::Avx512>, SmallTiered<SimdLevel::Avx512>
 #endif
                               >;
 TYPED_TEST_SUITE(IdMapTest, Maps);

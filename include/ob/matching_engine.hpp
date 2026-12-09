@@ -21,8 +21,11 @@
 
 namespace ob {
 
+// Engines that share a store must be given ids that are unique across all of them, as ITCH
+// order references are. Each engine detects duplicates of its own orders only.
 struct OrderStore {
-  explicit OrderStore(std::uint32_t max_orders) : pool(max_orders), ids(max_orders) {}
+  explicit OrderStore(std::uint32_t max_orders, std::uint32_t hot_sets = IdMap::kDefaultHotSets)
+      : pool(max_orders), ids(max_orders, hot_sets) {}
   void prefault() noexcept {
     pool.prefault();
     ids.prefault();
@@ -84,7 +87,7 @@ class MatchingEngine {
       store_->pool.free(s);
       return emit(EventType::Cancel, id, 0, side, trigger, qty, Reason::Capacity);
     }
-    store_->ids.insert(id, s);
+    remember(id, s);
   }
 
   OB_INLINE void cancel(OrderId id) noexcept {
@@ -168,10 +171,17 @@ class MatchingEngine {
   // Checks shared by every new order.
   OB_INLINE bool admit(OrderId id, Side side, Px px, Qty qty) noexcept {
     if (OB_UNLIKELY(qty == 0 || qty > kMaxQty)) return reject(id, side, px, qty, Reason::BadQty), false;
-    if (OB_UNLIKELY(id == 0 || store_->ids.find(id) != kNil))
+    // An id above every id this engine has ever rested cannot be one of its live orders, so the
+    // usual case needs no lookup (which would be a guaranteed miss in every tier of the map).
+    if (OB_UNLIKELY(id <= max_id_) && (id == 0 || store_->ids.find(id) != kNil))
       return reject(id, side, px, qty, Reason::DuplicateId), false;
     if (OB_UNLIKELY(store_->pool.full())) return reject(id, side, px, qty, Reason::Capacity), false;
     return true;
+  }
+
+  OB_INLINE void remember(OrderId id, Slot s) noexcept {
+    store_->ids.insert(id, s);
+    max_id_ = std::max(max_id_, id);
   }
 
   OB_INLINE Slot lookup(OrderId id) const noexcept {
@@ -195,7 +205,7 @@ class MatchingEngine {
         const Slot s = store_->pool.alloc();
         store_->pool[s] = Order{id, qty, px, kNil, kNil, owner, symbol_, S, Kind::Limit};
         if (OB_LIKELY(own<S>().push(s))) {
-          store_->ids.insert(id, s);
+          remember(id, s);
         } else {
           store_->pool.free(s);
           emit(EventType::Cancel, id, 0, S, px, qty, Reason::Capacity);
@@ -356,6 +366,7 @@ class MatchingEngine {
   AskLadder asks_;
   AskLadder buy_stops_;   // lowest trigger first
   BidLadder sell_stops_;  // highest trigger first
+  OrderId max_id_ = 0;  // highest id that ever rested here
   Slot active_head_ = kNil;
   Slot active_tail_ = kNil;
 };

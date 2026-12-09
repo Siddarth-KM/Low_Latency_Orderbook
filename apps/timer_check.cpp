@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <numeric>
+#include <random>
 #include <vector>
 
 #include "ob/clock.hpp"
@@ -14,6 +16,25 @@ std::vector<std::uint64_t> sample(int n, F f) {
   for (auto& x : v) x = f();
   std::sort(v.begin(), v.end());
   return v;
+}
+
+// Average load-to-use latency of a random pointer chase over `kb` kilobytes.
+double chase_ns(std::size_t kb, double ghz) {
+  struct alignas(64) Node { Node* next; };
+  const std::size_t n = kb * 1024 / sizeof(Node);
+  PageBuffer<Node> buf(n);
+  std::vector<std::uint32_t> order(n);
+  std::iota(order.begin(), order.end(), 0u);
+  std::shuffle(order.begin(), order.end(), std::mt19937(1));
+  for (std::size_t i = 0; i < n; ++i) buf[order[i]].next = &buf[order[(i + 1) % n]];
+  Node* p = &buf[0];
+  for (std::size_t i = 0; i < n; ++i) p = p->next;
+  const std::size_t hops = 4'000'000;
+  const std::uint64_t t0 = tsc_begin();
+  for (std::size_t i = 0; i < hops; ++i) p = p->next;
+  const std::uint64_t t1 = tsc_end();
+  if (!p) std::abort();
+  return double(t1 - t0) / ghz / double(hops);
 }
 
 int main(int argc, char** argv) {
@@ -51,4 +72,7 @@ int main(int argc, char** argv) {
   } else {
     std::printf("RDPRU not available\n");
   }
+  std::printf("pointer chase, ns per load:");
+  for (std::size_t kb : {32, 512, 2048, 8192, 14336, 32768, 131072}) std::printf("  %zuKB %.1f", kb, chase_ns(kb, ghz));
+  std::printf("\n");
 }

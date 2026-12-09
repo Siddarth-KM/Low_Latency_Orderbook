@@ -84,7 +84,9 @@ class EngineCheck {
   std::vector<std::unique_ptr<Symbol>> sym = std::vector<std::unique_ptr<Symbol>>(65536);
   Session session;
   Result result[kPhases];
-  std::uint64_t crossing_adds = 0, direct = 0, unknown = 0, next_id = 1ull << 63;
+  // Aggressors never rest, so their ids only need to be nonzero and distinct from live orders;
+  // bit 62 keeps them clear of ITCH references.
+  std::uint64_t crossing_adds = 0, direct = 0, unknown = 0, next_id = 1ull << 62;
 
   // Would price-time priority produce exactly this run of fills from the current book?
   template <class L>
