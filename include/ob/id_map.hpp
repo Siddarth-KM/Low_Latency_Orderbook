@@ -62,9 +62,9 @@ class BasicIdMap {
   static_assert(sizeof(Bucket) == 64);
 
  public:
-  // Sized for a load factor of at most ~50% at max_entries.
+  // Sized for a load factor of at most 80% at max_entries.
   explicit BasicIdMap(std::uint32_t max_entries)
-      : buckets_(std::bit_ceil(std::size_t{max_entries} * 2 / kWays + 1)),
+      : buckets_(std::bit_ceil(std::size_t{max_entries} / 4 + 2)),
         mask_(buckets_.size() - 1),
         shift_(64 - std::countr_zero(buckets_.size())) {
     assert(buckets_.size() >= 2);

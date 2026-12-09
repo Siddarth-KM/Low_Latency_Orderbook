@@ -33,8 +33,10 @@ class OrderPool {
     if (OB_LIKELY(free_ != kNil)) {
       const Slot s = free_;
       free_ = nodes_[s].next;
+      prefetch(free_);  // the next slot may have been freed long ago; fetch it before it is needed
       return s;
     }
+    prefetch(high_water_ + 2 <= capacity_ ? high_water_ + 2 : 0);
     return ++high_water_;
   }
 

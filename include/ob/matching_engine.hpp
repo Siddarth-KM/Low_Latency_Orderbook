@@ -40,6 +40,7 @@ struct EngineConfig {
   Px reference = 1'000'000;  // centre of the price window, e.g. yesterday's close
   std::uint16_t symbol = 0;
   bool enforce_tick = true;  // reject prices that are not a multiple of the tick
+  bool trusted_ids = false;  // ids are guaranteed unique upstream: skip duplicate detection
 };
 
 template <class Sink>
@@ -50,6 +51,7 @@ class MatchingEngine {
         sink_(&sink),
         tick_(cfg.enforce_tick ? cfg.book.tick : 1),
         symbol_(cfg.symbol),
+        trusted_ids_(cfg.trusted_ids),
         bids_(store.pool, cfg.book, cfg.reference),
         asks_(store.pool, cfg.book, cfg.reference),
         buy_stops_(store.pool, cfg.stops, cfg.reference),
@@ -173,7 +175,7 @@ class MatchingEngine {
     if (OB_UNLIKELY(qty == 0 || qty > kMaxQty)) return reject(id, side, px, qty, Reason::BadQty), false;
     // An id above every id this engine has ever rested cannot be one of its live orders, so the
     // usual case needs no lookup (which would be a guaranteed miss in every tier of the map).
-    if (OB_UNLIKELY(id <= max_id_) && (id == 0 || store_->ids.find(id) != kNil))
+    if (OB_UNLIKELY(id <= max_id_) && (id == 0 || (!trusted_ids_ && store_->ids.find(id) != kNil)))
       return reject(id, side, px, qty, Reason::DuplicateId), false;
     if (OB_UNLIKELY(store_->pool.full())) return reject(id, side, px, qty, Reason::Capacity), false;
     return true;
@@ -362,6 +364,7 @@ class MatchingEngine {
   Px hi_ = kNoBid;
   Px tick_;
   std::uint16_t symbol_;
+  bool trusted_ids_;
   BidLadder bids_;
   AskLadder asks_;
   AskLadder buy_stops_;   // lowest trigger first

@@ -30,6 +30,7 @@ struct Options {
   std::uint64_t ops = 0;
   int runs = 3, core = -1;
   std::uint64_t gap_ns = 0, evict_kb = 0;
+  std::uint32_t hot_sets = IdMap::kDefaultHotSets;
   bool cycles = false, large = false, require_ac = false;
 };
 
@@ -52,6 +53,7 @@ struct Workload {
   std::size_t warm = 0;  // leading operations that are executed but not timed
   std::uint32_t capacity = 0;
   Px reference = 1'000'000;
+  bool trusted_ids = false;
 };
 
 Workload load_replay(const Options& o) {
@@ -69,6 +71,7 @@ Workload load_replay(const Options& o) {
   if (o.ops) end = std::min(end, w.warm + std::size_t(o.ops));
   w.ops.resize(end);
   w.capacity = 1'000'000;
+  w.trusted_ids = true;  // ITCH order references are unique by specification
   return w;
 }
 
@@ -174,13 +177,14 @@ OB_INLINE void apply(Engine& e, const Op& op) noexcept {
 }
 
 struct Rig {
-  Rig(const Workload& w) : store(w.capacity), sink(12), engines(65536) {
+  Rig(const Workload& w, std::uint32_t hot_sets) : store(w.capacity, hot_sets), sink(12), engines(65536) {
     for (const Op& op : w.ops)
       if (!engines[op.symbol]) {
         EngineConfig c;
         c.symbol = op.symbol;
         c.enforce_tick = false;
         c.reference = w.reference;
+        c.trusted_ids = w.trusted_ids;
         engines[op.symbol] = std::make_unique<Engine>(store, sink, c);
         engines[op.symbol]->prefault();
       }
@@ -196,13 +200,16 @@ struct Rig {
 
 template <bool kCycles>
 void timed_pass(const Workload& w, const Options& o, double ghz, RunResult& r) {
-  Rig rig(w);
+  Rig rig(w, o.hot_sets);
   std::vector<unsigned char> trash((o.evict_kb ? o.evict_kb : 1) * 1024);
   const std::uint64_t gap = std::uint64_t(double(o.gap_ns) * ghz);
   volatile unsigned char sink = 0;
   for (std::size_t i = 0; i < w.warm; ++i) apply(*rig.raw[w.ops[i].symbol], w.ops[i]);
 
   for (std::size_t i = w.warm; i < w.ops.size(); ++i) {
+    // The trace is far larger than L3. A non-temporal prefetch keeps it from evicting engine
+    // data on its way through, as a real receiver's small reused buffer would not.
+    _mm_prefetch(reinterpret_cast<const char*>(w.ops.data() + std::min(i + 16, w.ops.size() - 1)), _MM_HINT_NTA);
     const Op op = w.ops[i];
     Engine& e = *rig.raw[op.symbol];
     const std::uint64_t ev0 = rig.sink.count();
@@ -245,8 +252,8 @@ void timed_pass(const Workload& w, const Options& o, double ghz, RunResult& r) {
 }
 
 // Whole-stream cost with no per-operation timer: the honest mean.
-double untimed_pass(const Workload& w, double ghz) {
-  Rig rig(w);
+double untimed_pass(const Workload& w, const Options& o, double ghz) {
+  Rig rig(w, o.hot_sets);
   for (std::size_t i = 0; i < w.warm; ++i) apply(*rig.raw[w.ops[i].symbol], w.ops[i]);
   const std::uint64_t t0 = tsc_begin();
   for (std::size_t i = w.warm; i < w.ops.size(); ++i) apply(*rig.raw[w.ops[i].symbol], w.ops[i]);
@@ -285,7 +292,7 @@ void run_workload(const Workload& w, const Options& o, double ghz) {
   std::printf("  p99 over %d runs: median %.1f, worst %.1f\n", o.runs, p99[p99.size() / 2], p99.back());
   if (!o.gap_ns && !o.evict_kb) {
     std::vector<double> m;
-    for (int k = 0; k < std::min(o.runs, 5); ++k) m.push_back(untimed_pass(w, ghz));
+    for (int k = 0; k < std::min(o.runs, 5); ++k) m.push_back(untimed_pass(w, o, ghz));
     std::sort(m.begin(), m.end());
     std::printf("  no per-op timer: %.1f ns/op mean (%.1f M ops/s)\n", m[m.size() / 2], 1000 / m[m.size() / 2]);
   }
@@ -320,6 +327,7 @@ int main(int argc, char** argv) try {
     else if (a == "--ops") o.ops = std::strtoull(val(), nullptr, 10);
     else if (a == "--runs") o.runs = std::max(1, std::atoi(val()));
     else if (a == "--core") o.core = std::atoi(val());
+    else if (a == "--hot-sets") o.hot_sets = std::uint32_t(std::atoi(val()));
     else if (a == "--gap-ns") o.gap_ns = std::strtoull(val(), nullptr, 10);
     else if (a == "--evict-kb") o.evict_kb = std::strtoull(val(), nullptr, 10);
     else if (a == "--cycles") o.cycles = true;
