@@ -23,8 +23,8 @@ using Slot = std::uint32_t;     // index into the order pool, 0 is the null slot
 
 inline constexpr Slot kNil = 0;
 inline constexpr Px kMaxPx = 2'000'000'000;  // $200,000.0000, the ITCH maximum
-inline constexpr Px kNoBid = std::numeric_limits<Px>::min();
 inline constexpr Px kNoAsk = std::numeric_limits<Px>::max();
+inline constexpr Px kNoBid = -kNoAsk;  // negating a price always gives a valid price key
 inline constexpr Qty kMaxQty = 1'000'000;
 
 enum class Side : std::uint8_t { Buy = 0, Sell = 1 };

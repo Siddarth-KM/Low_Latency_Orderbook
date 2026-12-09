@@ -51,13 +51,11 @@ class MatchingEngine {
   MatchingEngine(OrderStore& store, Sink& sink, const EngineConfig& cfg = {})
       : store_(&store),
         sink_(&sink),
-        tick_(cfg.enforce_tick ? cfg.book.tick : 1),
+        tick_inverse_(~std::uint64_t{0} / static_cast<std::uint32_t>(cfg.enforce_tick ? cfg.book.tick : 1) + 1),
         symbol_(cfg.symbol),
         trusted_ids_(cfg.trusted_ids),
-        bids_(store.pool, cfg.book, cfg.reference),
-        asks_(store.pool, cfg.book, cfg.reference),
-        buy_stops_(store.pool, cfg.stops, cfg.reference),
-        sell_stops_(store.pool, cfg.stops, cfg.reference) {}
+        ladder_{BidLadder(store.pool, cfg.book, cfg.reference), AskLadder(store.pool, cfg.book, cfg.reference),
+                AskLadder(store.pool, cfg.stops, cfg.reference), BidLadder(store.pool, cfg.stops, cfg.reference)} {}
 
   MatchingEngine(const MatchingEngine&) = delete;
   MatchingEngine& operator=(const MatchingEngine&) = delete;
@@ -65,15 +63,13 @@ class MatchingEngine {
   OB_INLINE void limit(OrderId id, Side side, Px px, Qty qty, Tif tif = Tif::Day, std::uint32_t owner = 0) noexcept {
     if (OB_UNLIKELY(!valid_px(px))) return reject(id, side, px, qty, Reason::BadPrice);
     if (!admit(id, side, px, qty)) return;
-    if (side == Side::Buy) enter<Side::Buy>(id, px, qty, tif, owner);
-    else enter<Side::Sell>(id, px, qty, tif, owner);
+    enter(id, side, px, qty, tif, owner);
   }
 
   OB_INLINE void market(OrderId id, Side side, Qty qty, Tif tif = Tif::Ioc, std::uint32_t owner = 0) noexcept {
     if (!admit(id, side, 0, qty)) return;
     if (tif == Tif::Day) tif = Tif::Ioc;
-    if (side == Side::Buy) enter<Side::Buy>(id, kMaxPx, qty, tif, owner);
-    else enter<Side::Sell>(id, 0, qty, tif, owner);
+    enter(id, side, worst_px(side), qty, tif, owner);
   }
 
   OB_INLINE void stop(OrderId id, Side side, Px trigger, Qty qty, std::uint32_t owner = 0) noexcept {
@@ -111,8 +107,7 @@ class MatchingEngine {
     o.px = px;
     o.qty = qty;
     if (OB_UNLIKELY(o.kind == Kind::Stop)) return requeue_stop(s);
-    if (o.side == Side::Buy) requeue<Side::Buy>(s);
-    else requeue<Side::Sell>(s);
+    requeue(s);
   }
 
   // Cancels `id` and enters `new_id` on the same side and of the same kind, as one operation.
@@ -133,48 +128,40 @@ class MatchingEngine {
     o.px = px;
     o.qty = qty;
     if (OB_UNLIKELY(o.kind == Kind::Stop)) return place_stop(s);
-    if (o.side == Side::Buy) reenter<Side::Buy>(s);
-    else reenter<Side::Sell>(s);
+    reenter(s);
   }
 
-  Px best_bid() const noexcept { return bids_.best(); }
-  Px best_ask() const noexcept { return asks_.best(); }
+  Px best_bid() const noexcept { return bids().best(); }
+  Px best_ask() const noexcept { return asks().best(); }
   Px last_trade() const noexcept { return last_; }  // 0 before the first trade
-  const BidLadder& bids() const noexcept { return bids_; }
-  const AskLadder& asks() const noexcept { return asks_; }
-  const AskLadder& buy_stops() const noexcept { return buy_stops_; }
-  const BidLadder& sell_stops() const noexcept { return sell_stops_; }
+  const Ladder& bids() const noexcept { return ladder_[0]; }
+  const Ladder& asks() const noexcept { return ladder_[1]; }
+  const Ladder& buy_stops() const noexcept { return ladder_[2]; }
+  const Ladder& sell_stops() const noexcept { return ladder_[3]; }
   OrderStore& store() noexcept { return *store_; }
 
   bool check_invariants() const {
-    return bids_.check_invariants() && asks_.check_invariants() && buy_stops_.check_invariants() &&
-           sell_stops_.check_invariants() && (bids_.empty() || asks_.empty() || bids_.best() < asks_.best());
+    for (const Ladder& l : ladder_)
+      if (!l.check_invariants()) return false;
+    return bids().empty() || asks().empty() || best_bid() < best_ask();
   }
 
   void prefault() noexcept {
-    bids_.prefault();
-    asks_.prefault();
-    buy_stops_.prefault();
-    sell_stops_.prefault();
+    for (Ladder& l : ladder_) l.prefault();
   }
 
  private:
-  template <Side S>
-  auto& own() noexcept {
-    if constexpr (S == Side::Buy) return bids_; else return asks_;
+  OB_INLINE Ladder& own(Side s) noexcept { return ladder_[static_cast<unsigned>(s)]; }
+  OB_INLINE Ladder& contra(Side s) noexcept { return ladder_[static_cast<unsigned>(s) ^ 1]; }
+  OB_INLINE Ladder& home(const Order& o) noexcept {
+    return ladder_[static_cast<unsigned>(o.side) | static_cast<unsigned>(o.kind) << 1];
   }
-  template <Side S>
-  auto& contra() noexcept {
-    if constexpr (S == Side::Buy) return asks_; else return bids_;
-  }
-  template <Side S>
-  static constexpr bool crosses(Px limit, Px best) noexcept {
-    // An empty side's sentinel best never crosses, because valid limits stay inside [0, kMaxPx].
-    return S == Side::Buy ? limit >= best : limit <= best;
-  }
+  // Limit price of a market order.
+  static constexpr Px worst_px(Side s) noexcept { return s == Side::Buy ? kMaxPx : 0; }
 
   OB_INLINE bool valid_px(Px px) const noexcept {
-    return px > 0 && px <= kMaxPx && static_cast<std::uint32_t>(px) % static_cast<std::uint32_t>(tick_) == 0;
+    // px % tick == 0 as one multiply (Lemire, Kaser and Kurz), exact for every 32-bit price.
+    return px > 0 && px <= kMaxPx && static_cast<std::uint32_t>(px) * tick_inverse_ <= tick_inverse_ - 1;
   }
 
   OB_INLINE void emit(EventType t, OrderId id, OrderId other, Side side, Px px, Qty qty,
@@ -209,25 +196,24 @@ class MatchingEngine {
     return OB_LIKELY(s != kNil && store_->pool[s].symbol == symbol_) ? s : kNil;
   }
 
-  template <Side S>
-  OB_INLINE void enter(OrderId id, Px px, Qty qty, Tif tif, std::uint32_t owner) noexcept {
-    emit(EventType::Accept, id, 0, S, px, qty);
-    if (OB_UNLIKELY(tif == Tif::Fok) && !contra<S>().can_fill(px, qty))
-      return emit(EventType::Cancel, id, 0, S, px, qty, Reason::FokUnfilled);
+  OB_INLINE void enter(OrderId id, Side side, Px px, Qty qty, Tif tif, std::uint32_t owner) noexcept {
+    emit(EventType::Accept, id, 0, side, px, qty);
+    if (OB_UNLIKELY(tif == Tif::Fok) && !contra(side).can_fill(px, qty))
+      return emit(EventType::Cancel, id, 0, side, px, qty, Reason::FokUnfilled);
 
-    const bool crossing = crosses<S>(px, contra<S>().best());
-    if (crossing) qty = match<S>(id, px, qty);
+    const bool crossing = contra(side).reaches(px);
+    if (crossing) qty = match(id, side, px, qty);
     if (qty != 0) {
       if (tif != Tif::Day) {
-        emit(EventType::Cancel, id, 0, S, px, qty, Reason::Unfilled);
+        emit(EventType::Cancel, id, 0, side, px, qty, Reason::Unfilled);
       } else {
         const Slot s = store_->pool.alloc();
-        store_->pool[s] = Order{id, qty, px, kNil, kNil, owner, symbol_, S, Kind::Limit};
-        if (OB_LIKELY(own<S>().push(s))) {
+        store_->pool[s] = Order{id, qty, px, kNil, kNil, owner, symbol_, side, Kind::Limit};
+        if (OB_LIKELY(own(side).push(s))) {
           remember(id, s);
         } else {
           store_->pool.free(s);
-          emit(EventType::Cancel, id, 0, S, px, qty, Reason::Capacity);
+          emit(EventType::Cancel, id, 0, side, px, qty, Reason::Capacity);
         }
       }
     }
@@ -235,9 +221,8 @@ class MatchingEngine {
   }
 
   // Trades against the other side until done or no longer crossing. Returns what is left.
-  template <Side S>
-  Qty match(OrderId taker, Px limit, Qty qty) noexcept {
-    auto& book = contra<S>();
+  Qty match(OrderId taker, Side side, Px limit, Qty qty) noexcept {
+    Ladder& book = contra(side);
     OrderPool& pool = store_->pool;
     do {
       const Px px = book.best();
@@ -247,49 +232,47 @@ class MatchingEngine {
       const Slot s = book.best_level().head;
       Order& maker = pool[s];
       if (qty < maker.qty) {
-        emit(EventType::Trade, taker, maker.id, S, px, qty);
+        emit(EventType::Trade, taker, maker.id, side, px, qty);
         maker.qty -= qty;
         book.best_level().qty -= qty;
         return 0;
       }
       pool.prefetch(maker.next);
-      emit(EventType::Trade, taker, maker.id, S, px, maker.qty);
+      emit(EventType::Trade, taker, maker.id, side, px, maker.qty);
       qty -= maker.qty;
       book.pop_best_front();
       store_->ids.erase(maker.id, s);
       pool.free(s);
-    } while (qty != 0 && crosses<S>(limit, book.best()));
+    } while (qty != 0 && book.reaches(limit));
     return qty;
   }
 
   // A limit order whose price changed or size grew: re-enters as if new, keeping its slot.
-  template <Side S>
   OB_INLINE void requeue(Slot s) noexcept {
     Order& o = store_->pool[s];
-    const bool crossing = crosses<S>(o.px, contra<S>().best());
-    if (crossing) o.qty = match<S>(o.id, o.px, o.qty);
+    const bool crossing = contra(o.side).reaches(o.px);
+    if (crossing) o.qty = match(o.id, o.side, o.px, o.qty);
     if (o.qty == 0) {
       store_->ids.erase(o.id, s);
       store_->pool.free(s);
-    } else if (OB_UNLIKELY(!own<S>().push(s))) {
+    } else if (OB_UNLIKELY(!own(o.side).push(s))) {
       drop(s);
     }
     if (crossing) after_trades();
   }
 
   // Second half of replace(): the order is in its slot but in neither a queue nor the id map.
-  template <Side S>
   OB_INLINE void reenter(Slot s) noexcept {
     Order& o = store_->pool[s];
-    const bool crossing = crosses<S>(o.px, contra<S>().best());
-    if (crossing) o.qty = match<S>(o.id, o.px, o.qty);
+    const bool crossing = contra(o.side).reaches(o.px);
+    if (crossing) o.qty = match(o.id, o.side, o.px, o.qty);
     if (OB_UNLIKELY(o.qty == 0)) {
       store_->pool.free(s);
-    } else if (OB_LIKELY(own<S>().push(s))) {
+    } else if (OB_LIKELY(own(o.side).push(s))) {
       remember(o.id, s);
     } else {
       store_->pool.free(s);
-      emit(EventType::Cancel, o.id, 0, S, o.px, o.qty, Reason::Capacity);
+      emit(EventType::Cancel, o.id, 0, o.side, o.px, o.qty, Reason::Capacity);
     }
     if (crossing) after_trades();
   }
@@ -300,7 +283,7 @@ class MatchingEngine {
     if (OB_UNLIKELY(triggered_by_last(o.side, o.px))) {
       activate(s);
       run_stops();
-    } else if (OB_LIKELY(push_stop(s))) {
+    } else if (OB_LIKELY(home(o).push(s))) {
       remember(o.id, s);
     } else {
       store_->pool.free(s);
@@ -314,7 +297,7 @@ class MatchingEngine {
       store_->ids.erase(o.id, s);
       activate(s);
       run_stops();
-    } else if (!push_stop(s)) {
+    } else if (!home(o).push(s)) {
       drop(s);
     }
   }
@@ -326,25 +309,8 @@ class MatchingEngine {
     store_->pool.free(s);
   }
 
-  OB_INLINE void unlink(Slot s) noexcept {
-    const Order& o = store_->pool[s];
-    if (OB_LIKELY(o.kind == Kind::Limit)) {
-      if (o.side == Side::Buy) bids_.unlink(s); else asks_.unlink(s);
-    } else {
-      if (o.side == Side::Buy) buy_stops_.unlink(s); else sell_stops_.unlink(s);
-    }
-  }
-  OB_INLINE void reduce(Slot s, Qty by) noexcept {
-    const Order& o = store_->pool[s];
-    if (OB_LIKELY(o.kind == Kind::Limit)) {
-      if (o.side == Side::Buy) bids_.reduce(s, by); else asks_.reduce(s, by);
-    } else {
-      if (o.side == Side::Buy) buy_stops_.reduce(s, by); else sell_stops_.reduce(s, by);
-    }
-  }
-  bool push_stop(Slot s) noexcept {
-    return store_->pool[s].side == Side::Buy ? buy_stops_.push(s) : sell_stops_.push(s);
-  }
+  OB_INLINE void unlink(Slot s) noexcept { home(store_->pool[s]).unlink(s); }
+  OB_INLINE void reduce(Slot s, Qty by) noexcept { home(store_->pool[s]).reduce(s, by); }
 
   // ---- stops ----------------------------------------------------------------------------
 
@@ -353,7 +319,7 @@ class MatchingEngine {
   }
 
   OB_INLINE void after_trades() noexcept {
-    if (OB_UNLIKELY(buy_stops_.best() <= hi_ || sell_stops_.best() >= lo_)) {
+    if (OB_UNLIKELY(buy_stops().best() <= hi_ || sell_stops().best() >= lo_)) {
       collect_triggered();
       run_stops();
     }
@@ -363,14 +329,13 @@ class MatchingEngine {
 
   // Moves every stop reached by [lo_, hi_] to the activation queue, then resets the range.
   void collect_triggered() noexcept {
-    while (buy_stops_.best() <= hi_) take_front(buy_stops_);
-    while (sell_stops_.best() >= lo_) take_front(sell_stops_);
+    while (buy_stops().best() <= hi_) take_front(ladder_[2]);
+    while (sell_stops().best() >= lo_) take_front(ladder_[3]);
     lo_ = kNoAsk;
     hi_ = kNoBid;
   }
 
-  template <class L>
-  void take_front(L& stops) noexcept {
+  void take_front(Ladder& stops) noexcept {
     const Slot s = stops.best_level().head;
     stops.pop_best_front();
     store_->ids.erase(store_->pool[s].id, s);
@@ -394,12 +359,8 @@ class MatchingEngine {
 
       emit(EventType::Trigger, o.id, 0, o.side, o.px, o.qty);
       Qty left = o.qty;
-      const Px limit = o.side == Side::Buy ? kMaxPx : 0;
-      if (o.side == Side::Buy) {
-        if (!asks_.empty()) left = match<Side::Buy>(o.id, limit, left);
-      } else {
-        if (!bids_.empty()) left = match<Side::Sell>(o.id, limit, left);
-      }
+      const Px limit = worst_px(o.side);
+      if (!contra(o.side).empty()) left = match(o.id, o.side, limit, left);
       if (left != 0) emit(EventType::Cancel, o.id, 0, o.side, limit, left, Reason::Unfilled);
       collect_triggered();
     }
@@ -410,13 +371,10 @@ class MatchingEngine {
   Px last_ = 0;
   Px lo_ = kNoAsk;  // price range printed since stops were last evaluated
   Px hi_ = kNoBid;
-  Px tick_;
+  std::uint64_t tick_inverse_;
   std::uint16_t symbol_;
   bool trusted_ids_;
-  BidLadder bids_;
-  AskLadder asks_;
-  AskLadder buy_stops_;   // lowest trigger first
-  BidLadder sell_stops_;  // highest trigger first
+  Ladder ladder_[4];  // bids, asks, buy stops (lowest trigger first), sell stops (highest first)
   OrderId max_id_ = 0;  // highest id that ever rested here
   Slot active_head_ = kNil;
   Slot active_tail_ = kNil;

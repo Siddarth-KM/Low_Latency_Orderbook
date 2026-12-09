@@ -11,15 +11,13 @@
 namespace itch {
 
 struct Book {
-  Book(ob::OrderStore& store, const ob::LadderConfig& cfg) : bids(store.pool, cfg, 0), asks(store.pool, cfg, 0) {}
-  ob::BidLadder bids;
-  ob::AskLadder asks;
+  Book(ob::OrderStore& store, const ob::LadderConfig& cfg)
+      : side{ob::BidLadder(store.pool, cfg, 0), ob::AskLadder(store.pool, cfg, 0)}, bids(side[0]), asks(side[1]) {}
+  ob::Ladder side[2];  // indexed by Side
+  ob::Ladder& bids;
+  ob::Ladder& asks;
 
-  OB_INLINE bool push(ob::Slot s, Side side) noexcept { return side == Side::Buy ? bids.push(s) : asks.push(s); }
-  OB_INLINE void unlink(ob::Slot s, Side side) noexcept { side == Side::Buy ? bids.unlink(s) : asks.unlink(s); }
-  OB_INLINE void reduce(ob::Slot s, Side side, Qty by) noexcept {
-    side == Side::Buy ? bids.reduce(s, by) : asks.reduce(s, by);
-  }
+  OB_INLINE ob::Ladder& of(Side s) noexcept { return side[static_cast<unsigned>(s)]; }
 };
 
 struct BuilderStats {
@@ -68,7 +66,7 @@ class BookBuilder {
     if (OB_UNLIKELY(store_.pool.full())) { ++stats_.dropped; return; }
     const ob::Slot s = store_.pool.alloc();
     store_.pool[s] = ob::Order{ref, qty, px, ob::kNil, ob::kNil, 0, loc, side, ob::Kind::Limit};
-    if (OB_UNLIKELY(!b->push(s, side))) {
+    if (OB_UNLIKELY(!b->of(side).push(s))) {
       store_.pool.free(s);
       ++stats_.dropped;
       return;
@@ -80,7 +78,7 @@ class BookBuilder {
     if (OB_UNLIKELY(s == ob::kNil)) { ++stats_.unknown_ref; return; }
     const ob::Order& o = store_.pool[s];
     if (qty < o.qty) {
-      books_[o.symbol]->reduce(s, o.side, qty);
+      books_[o.symbol]->of(o.side).reduce(s, qty);
       return;
     }
     if (OB_UNLIKELY(qty > o.qty)) ++stats_.over_execute;
@@ -89,7 +87,7 @@ class BookBuilder {
   }
   OB_INLINE void remove(ob::Slot s) noexcept {
     const ob::Order& o = store_.pool[s];
-    books_[o.symbol]->unlink(s, o.side);
+    books_[o.symbol]->of(o.side).unlink(s);
     store_.pool.free(s);
   }
 

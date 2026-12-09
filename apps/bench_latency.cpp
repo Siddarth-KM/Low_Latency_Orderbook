@@ -160,7 +160,7 @@ constexpr const char* kClassName[] = {"add (rests)", "cancel", "modify", "replac
 struct RunResult {
   LatencyHistogram all, by[kClasses];
   std::uint64_t fills = 0, fill_ticks = 0, events = 0;
-  double untimed_ns_per_op = 0;
+  double core_ghz = 0;  // clock the core really ran at, from RDPRU
 };
 
 using Engine = MatchingEngine<RingSink>;
@@ -206,6 +206,7 @@ void timed_pass(const Workload& w, const Options& o, double ghz, RunResult& r) {
   volatile unsigned char sink = 0;
   for (std::size_t i = 0; i < w.warm; ++i) apply(*rig.raw[w.ops[i].symbol], w.ops[i]);
 
+  const std::uint64_t run_c0 = has_rdpru() ? aperf() : 0, run_t0 = __rdtsc();
   for (std::size_t i = w.warm; i < w.ops.size(); ++i) {
     // The trace is far larger than L3. A non-temporal prefetch keeps it from evicting engine
     // data on its way through, as a real receiver's small reused buffer would not.
@@ -249,6 +250,7 @@ void timed_pass(const Workload& w, const Options& o, double ghz, RunResult& r) {
     r.by[c].add(dt);
     r.events += ev1 - ev0;
   }
+  if (run_c0) r.core_ghz = double(aperf() - run_c0) / double(__rdtsc() - run_t0) * ghz;
 }
 
 // Whole-stream cost with no per-operation timer: the honest mean.
@@ -270,12 +272,13 @@ void print_row(const char* name, const LatencyHistogram& h, double unit) {
 void run_workload(const Workload& w, const Options& o, double ghz) {
   const double unit = o.cycles ? 1.0 : ghz;
   std::printf("\n=== %s: %zu timed operations, %zu warm-up ===\n", w.name.c_str(), w.ops.size() - w.warm, w.warm);
-  std::vector<double> p99;
+  std::vector<double> p99, clock;
   RunResult total;
   for (int k = 0; k < o.runs; ++k) {
     RunResult r;
     if (o.cycles) timed_pass<true>(w, o, ghz, r); else timed_pass<false>(w, o, ghz, r);
     p99.push_back(double(r.all.percentile(.99)) / unit);
+    clock.push_back(r.core_ghz);
     total.all.merge(r.all);
     for (int c = 0; c < kClasses; ++c) total.by[c].merge(r.by[c]);
     total.fills += r.fills;
@@ -291,6 +294,8 @@ void run_workload(const Workload& w, const Options& o, double ghz) {
   std::sort(p99.begin(), p99.end());
   if (!o.cycles) std::printf("  within 100 ns: %.2f%% of operations (timer included)\n", 100 * total.all.fraction_within(100 * ghz));
   std::printf("  p99 over %d runs: median %.1f, worst %.1f\n", o.runs, p99[p99.size() / 2], p99.back());
+  std::sort(clock.begin(), clock.end());
+  std::printf("  core clock during runs: %.2f to %.2f GHz\n", clock.front(), clock.back());
   if (!o.gap_ns && !o.evict_kb) {
     std::vector<double> m;
     for (int k = 0; k < std::min(o.runs, 5); ++k) m.push_back(untimed_pass(w, o, ghz));

@@ -181,15 +181,14 @@ class Simulator {
   }
 
   // Each background order cancels at the hazard for its distance and time of day.
-  template <class L>
-  double cancel_rate(const L& ladder) const {
+  double cancel_rate(const ob::Ladder& ladder) const {
     double total = 0;
     walk(ladder, [&](int, std::uint32_t n, double h, const ob::Level&) { total += h * n; return true; });
     return total;
   }
-  template <class L, class F>
-  void walk(const L& ladder, F&& f) const {
-    const bool buy = std::is_same_v<L, ob::BidLadder>;
+  template <class F>
+  void walk(const ob::Ladder& ladder, F&& f) const {
+    const bool buy = &ladder == &engine_.bids();
     const double scale = p_.cancel_scale[std::size_t(std::min(int(now_ / kBinSeconds), kBins - 1))];
     const Px best = ladder.best();
     ladder.for_each([&](Px px, const ob::Level& lv) {
@@ -199,8 +198,7 @@ class Simulator {
       return f(d, lv.count - mine, scale * p_.cancel_hazard[std::size_t(d)], lv);
     });
   }
-  template <class L>
-  void random_cancel(const L& ladder, double total) {
+  void random_cancel(const ob::Ladder& ladder, double total) {
     double u = rng_.uniform() * total;
     OrderId victim = 0;
     walk(ladder, [&](int, std::uint32_t n, double h, const ob::Level& lv) {

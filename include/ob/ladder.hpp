@@ -2,13 +2,13 @@
 // One side of a book: a flat array of price levels covering a window of ticks, plus a cold
 // std::map for anything outside the window or off the tick grid (stub quotes, sub-penny junk).
 //
-// kHighFirst = true : best is the highest price (bids, sell stops)
-// kHighFirst = false: best is the lowest price  (asks, buy stops)
+// Internally a ladder works on keys, where a lower key is always a better price: the price
+// itself for asks and buy stops, the negated price for bids and sell stops. Both sides of the
+// book therefore run the same instructions, and the side of an order, which is close to a coin
+// flip, never has to be predicted by a branch.
 #include <algorithm>
 #include <cassert>
-#include <functional>
 #include <map>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -23,16 +23,13 @@ struct LadderConfig {
   std::uint32_t levels = 65536;  // power of two, 64 .. 262144
 };
 
-template <bool kHighFirst>
 class Ladder {
  public:
-  static constexpr Px kNone = kHighFirst ? kNoBid : kNoAsk;
-
-  static constexpr bool better(Px a, Px b) noexcept { return kHighFirst ? a > b : a < b; }
-
-  Ladder(OrderPool& pool, const LadderConfig& cfg, Px reference)
+  // high_first: the best price is the highest (bids, sell stops) rather than the lowest.
+  Ladder(OrderPool& pool, const LadderConfig& cfg, Px reference, bool high_first)
       : pool_(&pool),
         levels_(cfg.levels),
+        mirror_(high_first ? -1 : 0),
         bits_(cfg.levels),
         n_(cfg.levels),
         tick_(static_cast<std::uint32_t>(cfg.tick)),
@@ -40,11 +37,13 @@ class Ladder {
         inv_(((1ull << 40) + tick_ - 1) / tick_) {
     assert(cfg.tick > 0 && std::has_single_bit(cfg.levels));
     assert(std::uint64_t{cfg.levels} * tick_ < (1ull << 26));
-    set_base(reference);
+    set_base(key_of(reference));
   }
 
-  Px best() const noexcept { return best_; }
+  Px best() const noexcept { return key_of(best_); }  // kNoBid or kNoAsk when empty
   bool empty() const noexcept { return best_ == kNone; }
+  // True if the best price here is at least as good as `limit` for an order trading against it.
+  OB_INLINE bool reaches(Px limit) const noexcept { return key_of(limit) >= best_; }
   Level& best_level() noexcept { return *best_level_; }
   const Level& best_level() const noexcept { return *best_level_; }
   std::uint64_t recentres() const noexcept { return recentres_; }
@@ -54,89 +53,83 @@ class Ladder {
   // Appends an order to the back of its price level. False if the level would overflow.
   OB_INLINE bool push(Slot s) noexcept {
     Order& o = (*pool_)[s];
+    const Px key = key_of(o.px);
     std::uint32_t i;
     Level* lv;
-    if (OB_LIKELY(index_of(o.px, i))) {
+    if (OB_LIKELY(index_of(key, i))) {
       lv = &levels_[i];
-      if (lv->count == 0) bits_.set(i);
+      bits_.set(i);
     } else {
-      lv = far_level(o.px);
+      lv = far_level(key);
     }
     if (OB_UNLIKELY(__builtin_add_overflow(lv->qty, o.qty, &lv->qty))) {
       lv->qty -= o.qty;  // unsigned wrap restores the old value; the level was not empty
       return false;
     }
-    o.prev = lv->tail;
+    const Slot tail = lv->tail;
+    o.prev = tail;
     o.next = kNil;
-    if (lv->tail != kNil) (*pool_)[lv->tail].next = s; else lv->head = s;
+    (*pool_)[tail].next = s;  // an empty level links through the unused slot 0
+    lv->head = pick(tail == kNil, s, lv->head);
     lv->tail = s;
     ++lv->count;
-    if (better(o.px, best_)) {
-      best_ = o.px;
-      best_level_ = lv;
-    }
+    const bool better = key < best_;
+    best_ = pick(better, key, best_);
+    best_level_ = pick(better, lv, best_level_);
     return true;
   }
 
   // Unlinks an order from anywhere in its queue. The pool slot stays allocated.
   OB_INLINE void unlink(Slot s) noexcept {
     const Order& o = (*pool_)[s];
-    Level& lv = level_at(o.px);
-    if (o.prev != kNil) (*pool_)[o.prev].next = o.next; else lv.head = o.next;
-    if (o.next != kNil) (*pool_)[o.next].prev = o.prev; else lv.tail = o.prev;
+    const Px key = key_of(o.px);
+    const Slot prev = o.prev, next = o.next;
+    Level& lv = level_at(key);
     lv.qty -= o.qty;
-    if (--lv.count == 0) drop_level(o.px);
+    (*pool_)[prev].next = next;
+    (*pool_)[next].prev = prev;
+    lv.head = pick(prev == kNil, next, lv.head);
+    lv.tail = pick(next == kNil, prev, lv.tail);
+    if (--lv.count == 0) drop_level(key);
   }
 
   // Reduces open quantity in place, keeping queue priority. Precondition: by < open qty.
   OB_INLINE void reduce(Slot s, Qty by) noexcept {
     Order& o = (*pool_)[s];
     o.qty -= by;
-    level_at(o.px).qty -= by;
+    level_at(key_of(o.px)).qty -= by;
   }
 
   // Removes the front order of the best level. Cheaper than unlink(): no lookup needed.
   OB_INLINE void pop_best_front() noexcept {
     Level& lv = *best_level_;
     const Order& o = (*pool_)[lv.head];
+    const Slot next = o.next;
     lv.qty -= o.qty;
-    lv.head = o.next;
-    if (--lv.count == 0) {
-      lv.tail = kNil;
-      drop_level(best_);
-    } else {
-      (*pool_)[lv.head].prev = kNil;
-    }
+    lv.head = next;
+    lv.tail = pick(next == kNil, kNil, lv.tail);
+    (*pool_)[next].prev = kNil;
+    if (--lv.count == 0) drop_level(best_);
   }
 
   // True if at least `want` shares rest at prices equal to or better than `limit`.
   template <SimdLevel kSimd = kSumSimd>
   bool can_fill(Px limit, Qty want) const noexcept {
-    if (empty() || better(limit, best_)) return false;
+    if (!reaches(limit)) return false;
     std::uint64_t have = best_level_->qty;
     if (OB_LIKELY(have >= want)) return true;
     if (OB_UNLIKELY(!far_.empty())) return can_fill_cold(limit, want);
 
     // Dense walk away from the best price, in blocks, stopping once enough is found.
-    std::uint32_t bi;
-    index_of(best_, bi);
+    std::uint32_t lo;
+    index_of(best_, lo);
+    ++lo;
+    const std::uint32_t hi = limit_index(key_of(limit)) + 1;
     constexpr std::uint32_t kBlock = 16;
-    if constexpr (kHighFirst) {
-      std::uint32_t lo = limit_index(limit);  // lowest acceptable index
-      std::uint32_t hi = bi;                  // exclusive
-      while (have < want && hi > lo) {
-        const std::uint32_t n = std::min(kBlock, hi - lo);
-        hi -= n;
-        have += simd::sum_qty<kSimd>(&levels_[hi], n);
-      }
-    } else {
-      std::uint32_t lo = bi + 1;
-      const std::uint32_t hi = limit_index(limit) + 1;
-      while (have < want && lo < hi) {
-        const std::uint32_t n = std::min(kBlock, hi - lo);
-        have += simd::sum_qty<kSimd>(&levels_[lo], n);
-        lo += n;
-      }
+    while (have < want && lo < hi) {
+      const std::uint32_t n = std::min(kBlock, hi - lo);
+      have += simd::sum_qty<kSimd>(&levels_[lo], n);
+      lo += n;
     }
     return have >= want;
   }
@@ -144,17 +137,17 @@ class Ladder {
   // Same answer as can_fill, hopping between occupied levels with the bitmap instead of
   // summing the dense array. Kept for the SIMD-versus-scalar benchmark.
   bool can_fill_bitmap(Px limit, Qty want) const noexcept {
-    if (empty() || better(limit, best_)) return false;
+    if (!reaches(limit)) return false;
     std::uint64_t have = best_level_->qty;
     if (have >= want) return true;
     if (!far_.empty()) return can_fill_cold(limit, want);
     std::uint32_t i;
     index_of(best_, i);
     for (;;) {
-      const std::int32_t nx = kHighFirst ? bits_.next_below(i) : bits_.next_above(i);
+      const std::int32_t nx = bits_.next_above(i);
       if (nx < 0) return false;
       i = static_cast<std::uint32_t>(nx);
-      if (better(limit, price_of(i))) return false;
+      if (key_at(i) > key_of(limit)) return false;
       have += levels_[i].qty;
       if (have >= want) return true;
     }
@@ -166,34 +159,23 @@ class Ladder {
   std::uint64_t depth(std::uint32_t ticks) const noexcept {
     std::uint32_t i;
     if (empty() || !index_of(best_, i)) return 0;
-    if constexpr (kHighFirst) {
-      const std::uint32_t lo = i >= ticks ? i - ticks : 0;
-      return simd::sum_qty<kSimd>(&levels_[lo], i - lo + 1);
-    } else {
-      const std::uint32_t hi = std::min(i + ticks, n_ - 1);
-      return simd::sum_qty<kSimd>(&levels_[i], hi - i + 1);
-    }
+    return simd::sum_qty<kSimd>(&levels_[i], std::min(i + ticks, n_ - 1) - i + 1);
   }
 
-  const Level* find(Px px) const noexcept {
-    std::uint32_t i;
-    if (index_of(px, i)) return levels_[i].count ? &levels_[i] : nullptr;
-    const auto it = far_.find(px);
-    return it == far_.end() ? nullptr : &it->second;
-  }
+  const Level* find(Px px) const noexcept { return find_key(key_of(px)); }
 
   // Visits levels from best to worst until f(px, level) returns false. Not for the hot path.
   template <class F>
   void for_each(F&& f) const {
     auto cold = far_.begin();
-    std::int32_t i = kHighFirst ? bits_.highest() : bits_.lowest();
+    std::int32_t i = bits_.lowest();
     while (i >= 0 || cold != far_.end()) {
-      const bool dense = i >= 0 && (cold == far_.end() || better(price_of(i), cold->first));
+      const bool dense = i >= 0 && (cold == far_.end() || key_at(i) < cold->first);
       if (dense) {
-        if (!f(price_of(i), levels_[i])) return;
-        i = kHighFirst ? bits_.next_below(i) : bits_.next_above(i);
+        if (!f(key_of(key_at(i)), levels_[i])) return;
+        i = bits_.next_above(i);
       } else {
-        if (!f(cold->first, cold->second)) return;
+        if (!f(key_of(cold->first), cold->second)) return;
         ++cold;
       }
     }
@@ -206,7 +188,7 @@ class Ladder {
     for (std::uint32_t i = 0; i < n_; ++i)
       if (bits_.test(i) != (levels_[i].count != 0)) return false;
     for_each([&](Px px, const Level& lv) {
-      if (first == kNone) first = px;
+      if (first == kNone) first = key_of(px);
       std::uint64_t q = 0;
       std::uint32_t c = 0;
       Slot prev = kNil;
@@ -220,49 +202,62 @@ class Ladder {
       ok &= prev == lv.tail && q == lv.qty && c == lv.count && c != 0;
       return ok;
     });
-    return ok && first == best_ && (empty() || find(best_) == best_level_);
+    return ok && first == best_ && (empty() || find_key(best_) == best_level_);
   }
 
  private:
-  using FarMap = std::map<Px, Level, std::conditional_t<kHighFirst, std::greater<Px>, std::less<Px>>>;
+  static constexpr Px kNone = kNoAsk;  // key of "no best price"; kNoBid mirrors to it
 
-  Px price_of(std::uint32_t i) const noexcept { return base_ + static_cast<Px>(i * tick_); }
+  // Negates on mirrored ladders. Its own inverse, so it also turns keys back into prices.
+  OB_INLINE Px key_of(Px px) const noexcept { return (px ^ mirror_) - mirror_; }
 
-  // Index of px if it is inside the window and on the tick grid. The division by the tick is
+  // A select the compiler should turn into a conditional move, not a branch.
+  template <class T>
+  OB_INLINE static T pick(bool c, T a, T b) noexcept {
+    return __builtin_unpredictable(c) ? a : b;
+  }
+
+  Px key_at(std::uint32_t i) const noexcept { return base_ + static_cast<Px>(i * tick_); }
+
+  // Index of a key if it is inside the window and on the tick grid. The division by the tick is
   // a multiply by a 2^40-scaled reciprocal, exact for every offset below 2^26.
-  OB_INLINE bool index_of(Px px, std::uint32_t& i) const noexcept {
-    const std::uint32_t d = static_cast<std::uint32_t>(px) - static_cast<std::uint32_t>(base_);
+  OB_INLINE bool index_of(Px key, std::uint32_t& i) const noexcept {
+    const std::uint32_t d = static_cast<std::uint32_t>(key) - static_cast<std::uint32_t>(base_);
     if (OB_UNLIKELY(d >= span_)) return false;
     i = static_cast<std::uint32_t>((d * inv_) >> 40);
     return OB_LIKELY(i * tick_ == d);
   }
 
-  // Window index of the last level that is still acceptable at `limit`, clamped to the window.
+  // Window index of the last level still acceptable at `limit`, which is never better than best.
   std::uint32_t limit_index(Px limit) const noexcept {
     const std::int64_t d = std::int64_t{limit} - base_;
-    if (d < 0) return 0;  // only reachable for bids: limit is never better than best here
-    if (d >= span_) return n_ - 1;
-    const std::uint32_t q = static_cast<std::uint32_t>(d) / tick_;
-    return kHighFirst && q * tick_ != static_cast<std::uint32_t>(d) ? q + 1 : q;
+    return d >= span_ ? n_ - 1 : static_cast<std::uint32_t>(d) / tick_;
   }
 
-  OB_INLINE Level& level_at(Px px) noexcept {
+  const Level* find_key(Px key) const noexcept {
     std::uint32_t i;
-    if (OB_LIKELY(index_of(px, i))) return levels_[i];
-    return far_.find(px)->second;
+    if (index_of(key, i)) return levels_[i].count ? &levels_[i] : nullptr;
+    const auto it = far_.find(key);
+    return it == far_.end() ? nullptr : &it->second;
   }
 
-  OB_INLINE void drop_level(Px px) noexcept {
+  OB_INLINE Level& level_at(Px key) noexcept {
     std::uint32_t i;
-    if (OB_LIKELY(index_of(px, i))) {
+    if (OB_LIKELY(index_of(key, i))) return levels_[i];
+    return far_.find(key)->second;
+  }
+
+  OB_INLINE void drop_level(Px key) noexcept {
+    std::uint32_t i;
+    if (OB_LIKELY(index_of(key, i))) {
       bits_.clear(i);
-      if (px != best_) return;
-      const std::int32_t nx = kHighFirst ? bits_.next_below(i) : bits_.next_above(i);
-      best_ = nx >= 0 ? price_of(static_cast<std::uint32_t>(nx)) : kNone;
+      if (key != best_) return;
+      const std::int32_t nx = bits_.next_above(i);
+      best_ = nx >= 0 ? key_at(static_cast<std::uint32_t>(nx)) : kNone;
       best_level_ = nx >= 0 ? &levels_[static_cast<std::uint32_t>(nx)] : nullptr;
-      if (OB_UNLIKELY(better(far_best_, best_))) use_far_best();
+      if (OB_UNLIKELY(far_best_ < best_)) use_far_best();
     } else {
-      drop_far(px);
+      drop_far(key);
     }
   }
 
@@ -271,30 +266,30 @@ class Ladder {
     best_level_ = &far_.begin()->second;
   }
 
-  OB_NOINLINE void drop_far(Px px) noexcept {
-    far_.erase(px);
+  OB_NOINLINE void drop_far(Px key) noexcept {
+    far_.erase(key);
     far_best_ = far_.empty() ? kNone : far_.begin()->first;
-    if (px == best_) reset_best();
+    if (key == best_) reset_best();
   }
 
   void reset_best() noexcept {
-    const std::int32_t i = kHighFirst ? bits_.highest() : bits_.lowest();
-    best_ = i >= 0 ? price_of(static_cast<std::uint32_t>(i)) : kNone;
+    const std::int32_t i = bits_.lowest();
+    best_ = i >= 0 ? key_at(static_cast<std::uint32_t>(i)) : kNone;
     best_level_ = i >= 0 ? &levels_[static_cast<std::uint32_t>(i)] : nullptr;
-    if (better(far_best_, best_)) use_far_best();
+    if (far_best_ < best_) use_far_best();
   }
 
   // Cold path for prices outside the window. If the price would become the new best and is on
   // the tick grid, the window moves to it; otherwise the level lives in the map.
-  OB_NOINLINE Level* far_level(Px px) {
-    if (better(px, best_) && px % static_cast<Px>(tick_) == 0) {
-      recentre(px);
+  OB_NOINLINE Level* far_level(Px key) {
+    if (key < best_ && key % static_cast<Px>(tick_) == 0) {
+      recentre(key);
       std::uint32_t i;
-      index_of(px, i);
-      if (levels_[i].count == 0) bits_.set(i);
+      index_of(key, i);
+      bits_.set(i);
       return &levels_[i];
     }
-    Level& lv = far_[px];
+    Level& lv = far_[key];
     far_best_ = far_.begin()->first;
     return &lv;
   }
@@ -309,23 +304,23 @@ class Ladder {
     ++recentres_;
     std::vector<std::pair<Px, Level>> moved;
     for (std::int32_t i = bits_.lowest(); i >= 0; i = bits_.next_above(static_cast<std::uint32_t>(i)))
-      moved.emplace_back(price_of(static_cast<std::uint32_t>(i)), levels_[i]);
-    for (const auto& [px, lv] : moved) {
+      moved.emplace_back(key_at(static_cast<std::uint32_t>(i)), levels_[i]);
+    for (const auto& [key, lv] : moved) {
       std::uint32_t i;
-      index_of(px, i);
+      index_of(key, i);
       levels_[i] = Level{};
       bits_.clear(i);
     }
     moved.insert(moved.end(), far_.begin(), far_.end());
     far_.clear();
     set_base(centre);
-    for (const auto& [px, lv] : moved) {
+    for (const auto& [key, lv] : moved) {
       std::uint32_t i;
-      if (index_of(px, i)) {
+      if (index_of(key, i)) {
         levels_[i] = lv;
         bits_.set(i);
       } else {
-        far_.emplace(px, lv);
+        far_.emplace(key, lv);
       }
     }
     far_best_ = far_.empty() ? kNone : far_.begin()->first;
@@ -335,29 +330,35 @@ class Ladder {
   OB_NOINLINE bool can_fill_cold(Px limit, Qty want) const noexcept {
     std::uint64_t have = 0;
     for_each([&](Px px, const Level& lv) {
-      if (better(limit, px)) return false;
+      if (key_of(px) > key_of(limit)) return false;
       have += lv.qty;
       return have < want;
     });
     return have >= want;
   }
 
+  // Hot members first, so that one operation touches as few lines as possible.
   OrderPool* pool_;
   PageBuffer<Level> levels_;
-  Px best_ = kNone;
   Level* best_level_ = nullptr;
+  Px best_ = kNone;  // a key, like base_ and far_best_
+  Px mirror_;        // 0, or -1 to negate
+  Px base_ = 0;
+  Px far_best_ = kNone;
   Bitmap bits_;
   std::uint32_t n_;
   std::uint32_t tick_;
   std::uint32_t span_;
   std::uint64_t inv_;
-  Px base_ = 0;
-  Px far_best_ = kNone;
-  FarMap far_;
+  std::map<Px, Level> far_;
   std::uint64_t recentres_ = 0;
 };
 
-using BidLadder = Ladder<true>;
-using AskLadder = Ladder<false>;
+struct BidLadder : Ladder {
+  BidLadder(OrderPool& pool, const LadderConfig& cfg, Px reference) : Ladder(pool, cfg, reference, true) {}
+};
+struct AskLadder : Ladder {
+  AskLadder(OrderPool& pool, const LadderConfig& cfg, Px reference) : Ladder(pool, cfg, reference, false) {}
+};
 
 }  // namespace ob
