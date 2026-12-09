@@ -52,10 +52,23 @@ FetchContent_Declare(googletest
   DOWNLOAD_EXTRACT_TIMESTAMP ON EXCLUDE_FROM_ALL)
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+FetchContent_Declare(zlib-ng
+  URL https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.2.4.zip
+  DOWNLOAD_EXTRACT_TIMESTAMP ON EXCLUDE_FROM_ALL)
+set(ZLIB_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(ZLIBNG_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(googletest zlib-ng)
 
 add_executable(timer_check apps/timer_check.cpp)
 target_link_libraries(timer_check PRIVATE ob)
+
+add_executable(itch_filter apps/itch_filter.cpp)
+target_link_libraries(itch_filter PRIVATE ob zlibstatic)
+target_include_directories(itch_filter SYSTEM PRIVATE ${zlib-ng_BINARY_DIR} ${zlib-ng_SOURCE_DIR})
+
+add_executable(itch_replay apps/itch_replay.cpp)
+target_link_libraries(itch_replay PRIVATE ob)
 
 enable_testing()
 include(GoogleTest)
