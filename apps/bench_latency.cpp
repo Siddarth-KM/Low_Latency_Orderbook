@@ -1,6 +1,6 @@
 // Per-operation latency of the matching engine.
 //   bench_latency [--itch file] [--ops N] [--runs N] [--gap-ns N] [--evict-kb N]
-//                 [--cycles] [--large-pages] [--core N] [--locate N] [--hot-sets N] [--csv prefix] [--require-ac]
+//                 [--cycles] [--large-pages] [--reserve-cache] [--core N] [--locate N] [--hot-sets N] [--capacity N] [--csv prefix] [--require-ac]
 //
 // Workload "replay": every engine call implied by a real ITCH day. Pre-market builds the book
 //   untimed; regular hours are timed.
@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,9 +31,10 @@ struct Options {
   std::uint64_t ops = 0;
   int runs = 3, core = -1;
   std::uint64_t gap_ns = 0, evict_kb = 0;
+  std::uint32_t capacity = 700'000;  // replay order store; live orders peak near 613,000 on both sample days
   int locate = -1;  // replay one symbol only
   std::uint32_t hot_sets = IdMap::kDefaultHotSets;
-  bool cycles = false, large = false, require_ac = false;
+  bool cycles = false, reserve = false, large = false, require_ac = false;
 };
 
 struct Rng {
@@ -72,7 +74,7 @@ Workload load_replay(const Options& o) {
   while (end < w.ops.size() && w.ops[end].phase != itch::kPost) ++end;
   if (o.ops) end = std::min(end, w.warm + std::size_t(o.ops));
   w.ops.resize(end);
-  w.capacity = 700'000;  // live orders peak near 613,000 on both sample days
+  w.capacity = o.capacity;
   w.trusted_ids = true;  // ITCH order references are unique by specification
   return w;
 }
@@ -160,6 +162,8 @@ constexpr const char* kClassName[] = {"add (rests)", "cancel", "modify", "replac
 struct RunResult {
   LatencyHistogram all, by[kClasses];
   std::uint64_t fills = 0, fill_ticks = 0, events = 0;
+  std::uint32_t peak_live = 0;
+  std::uint64_t store_full = 0;  // operations that ended with no free slot
   double core_ghz = 0;  // clock the core really ran at, from RDPRU
 };
 
@@ -232,6 +236,8 @@ void timed_pass(const Workload& w, const Options& o, double ghz, RunResult& r) {
       dt = tsc_end() - t0;
     }
 
+    r.peak_live = std::max(r.peak_live, rig.store.pool.live());
+    if (OB_UNLIKELY(rig.store.pool.full())) ++r.store_full;
     std::uint64_t fills = 0;
     const std::uint64_t ev1 = rig.sink.count();
     if (ev1 - ev0 > 1)
@@ -279,6 +285,8 @@ void run_workload(const Workload& w, const Options& o, double ghz) {
     if (o.cycles) timed_pass<true>(w, o, ghz, r); else timed_pass<false>(w, o, ghz, r);
     p99.push_back(double(r.all.percentile(.99)) / unit);
     clock.push_back(r.core_ghz);
+    if (r.store_full) throw std::runtime_error("order store too small for this workload; raise --capacity");
+    total.peak_live = std::max(total.peak_live, r.peak_live);
     total.all.merge(r.all);
     for (int c = 0; c < kClasses; ++c) total.by[c].merge(r.by[c]);
     total.fills += r.fills;
@@ -294,6 +302,7 @@ void run_workload(const Workload& w, const Options& o, double ghz) {
   std::sort(p99.begin(), p99.end());
   if (!o.cycles) std::printf("  within 100 ns: %.2f%% of operations (timer included)\n", 100 * total.all.fraction_within(100 * ghz));
   std::printf("  p99 over %d runs: median %.1f, worst %.1f\n", o.runs, p99[p99.size() / 2], p99.back());
+  std::printf("  peak live orders %u of %u\n", total.peak_live, w.capacity);
   std::sort(clock.begin(), clock.end());
   std::printf("  core clock during runs: %.2f to %.2f GHz\n", clock.front(), clock.back());
   if (!o.gap_ns && !o.evict_kb) {
@@ -333,10 +342,12 @@ int main(int argc, char** argv) try {
     else if (a == "--ops") o.ops = std::strtoull(val(), nullptr, 10);
     else if (a == "--runs") o.runs = std::max(1, std::atoi(val()));
     else if (a == "--core") o.core = std::atoi(val());
+    else if (a == "--capacity") o.capacity = std::uint32_t(std::strtoul(val(), nullptr, 10));
     else if (a == "--locate") o.locate = std::atoi(val());
     else if (a == "--hot-sets") o.hot_sets = std::uint32_t(std::atoi(val()));
     else if (a == "--gap-ns") o.gap_ns = std::strtoull(val(), nullptr, 10);
     else if (a == "--evict-kb") o.evict_kb = std::strtoull(val(), nullptr, 10);
+    else if (a == "--reserve-cache") o.reserve = true;
     else if (a == "--cycles") o.cycles = true;
     else if (a == "--large-pages") o.large = true;
     else if (a == "--require-ac") o.require_ac = true;
@@ -354,6 +365,8 @@ int main(int argc, char** argv) try {
 
   if (o.large && !enable_large_pages()) std::puts("large pages unavailable: account lacks 'Lock pages in memory'");
   const CpuInfo cpu = pin_to_fast_core(o.core);
+  std::optional<CacheReservation> hold;
+  if (o.reserve) hold.emplace(cpu.logical);
   const double ghz = calibrate_tsc();
   LatencyHistogram empty;
   for (int i = 0; i < 1'000'000; ++i) {
@@ -361,8 +374,8 @@ int main(int argc, char** argv) try {
     empty.add((o.cycles ? aperf() : tsc_end()) - t0);
   }
   const double unit = o.cycles ? 1.0 : ghz;
-  std::printf("cpu %d (class %d of %d), TSC %.3f GHz, large pages %s\n", cpu.logical, cpu.efficiency_class,
-              cpu.max_class, ghz, g_use_large_pages ? "on" : "off");
+  std::printf("cpu %d (class %d of %d), TSC %.3f GHz, large pages %s, shared cache %s\n", cpu.logical, cpu.efficiency_class,
+              cpu.max_class, ghz, g_use_large_pages ? "on" : "off", hold && hold->held() ? "reserved" : "open to other programs");
   std::printf("timer overhead included in every figure: p50 %.1f, p99 %.1f %s\n", double(empty.percentile(.5)) / unit,
               double(empty.percentile(.99)) / unit, o.cycles ? "cycles" : "ns");
   for (const Workload& w : work) run_workload(w, o, ghz);

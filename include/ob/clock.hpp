@@ -1,8 +1,11 @@
 #pragma once
 // Cycle-level timing plus the process set-up needed to get trustworthy numbers on a laptop:
 // pin to one performance core and raise priority.
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <thread>
+#include <vector>
 
 #include "ob/memory.hpp"
 #include "ob/types.hpp"
@@ -117,7 +120,62 @@ inline bool on_ac_power() {
   SYSTEM_POWER_STATUS s;
   return GetSystemPowerStatus(&s) && s.ACLineStatus == 1;
 }
+
+// Keeps every other program off the cores that share an L3 cache with `logical`, by occupying
+// their logical processors with waiting threads for as long as the object lives. Without it,
+// whatever else the laptop is running replaces this process's data in the shared cache within
+// 20 to 80 ms. It stands in for core isolation (isolcpus, cpusets), which Windows lacks.
+class CacheReservation {
+ public:
+  explicit CacheReservation(int logical) {
+    if (logical < 0) return;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    std::vector<char> buf(len);
+    auto* base = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data());
+    if (!GetLogicalProcessorInformationEx(RelationCache, base, &len)) return;
+    KAFFINITY share = 0;
+    for (DWORD i = 0; i < len;) {
+      const auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + i);
+      if (e->Cache.Level == 3 && (e->Cache.GroupMask.Mask >> logical & 1)) share = e->Cache.GroupMask.Mask;
+      i += e->Size;
+    }
+    share &= ~(KAFFINITY{1} << logical);
+    for (int c = 0; c < 64; ++c)
+      if (share >> c & 1) threads_.emplace_back([this, c] { hold(c); });
+    Sleep(20);
+  }
+  ~CacheReservation() {
+    stop_ = true;
+    for (auto& t : threads_) t.join();
+  }
+  CacheReservation(const CacheReservation&) = delete;
+  CacheReservation& operator=(const CacheReservation&) = delete;
+  std::size_t held() const noexcept { return threads_.size(); }
+
+ private:
+  void hold(int cpu) const noexcept {
+    SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << cpu);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    while (!stop_.load(std::memory_order_relaxed)) {
+#if defined(__MWAITX__)
+      // A light wait: the thread sharing our core gets all of it, as if this one were absent.
+      _mm_monitorx(const_cast<std::atomic<bool>*>(&stop_), 0, 0);
+      if (!stop_.load(std::memory_order_relaxed)) _mm_mwaitx(2, 0xF0, 1'000'000);
 #else
+      _mm_pause();
+#endif
+    }
+  }
+  std::atomic<bool> stop_{false};
+  std::vector<std::thread> threads_;
+};
+#else
+class CacheReservation {
+ public:
+  explicit CacheReservation(int) {}
+  std::size_t held() const noexcept { return 0; }
+};
 inline CpuInfo pin_to_fast_core(int core = -1) {
   CpuInfo info;
   info.logical = core >= 0 ? core : 1;
