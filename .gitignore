@@ -1,0 +1,9 @@
+build/
+data/
+results/
+.venv/
+__pycache__/
+.vs/
+.cache/
+*.profraw
+*.profdata

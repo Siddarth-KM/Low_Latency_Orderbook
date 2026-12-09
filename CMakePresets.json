@@ -1,0 +1,45 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base", "hidden": true, "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++" }
+    },
+    {
+      "name": "release", "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG" }
+    },
+    {
+      "name": "asan", "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O1 -g",
+        "OB_SANITIZE": "address,undefined"
+      }
+    },
+    {
+      "name": "avx2", "inherits": "release",
+      "cacheVariables": { "OB_ARCH": "x86-64-v3" }
+    },
+    {
+      "name": "pgo-gen", "inherits": "release",
+      "cacheVariables": { "OB_PGO": "generate" }
+    },
+    {
+      "name": "pgo", "inherits": "release",
+      "cacheVariables": { "OB_PGO": "use", "OB_LTO": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "avx2", "configurePreset": "avx2" },
+    { "name": "pgo-gen", "configurePreset": "pgo-gen" },
+    { "name": "pgo", "configurePreset": "pgo" }
+  ],
+  "testPresets": [
+    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } },
+    { "name": "avx2", "configurePreset": "avx2", "output": { "outputOnFailure": true } }
+  ]
+}
