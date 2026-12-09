@@ -70,6 +70,9 @@ target_include_directories(itch_filter SYSTEM PRIVATE ${zlib-ng_BINARY_DIR} ${zl
 add_executable(itch_replay apps/itch_replay.cpp)
 target_link_libraries(itch_replay PRIVATE ob)
 
+add_executable(bench_latency apps/bench_latency.cpp)
+target_link_libraries(bench_latency PRIVATE ob)
+
 enable_testing()
 include(GoogleTest)
 add_executable(unit_tests tests/test_components.cpp tests/test_engine.cpp)
