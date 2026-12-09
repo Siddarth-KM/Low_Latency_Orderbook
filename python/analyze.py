@@ -172,7 +172,7 @@ def plot_latency(prefix):
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.axvline(100, color=AXIS, lw=1)
-        ax.text(103, 60, "100 ns target", color=INK2, fontsize=9, va="center")
+        ax.text(106, 1.02, "100 ns target", color=INK2, fontsize=9, va="top", transform=ax.get_xaxis_transform())
         ax.plot([p99], [1], "o", ms=8, mfc=COLOR[CAL], mec="white", mew=2)
         ax.annotate(f"p99 = {p99:.0f} ns", (p99, 1), xytext=(10, 6), textcoords="offset points")
         ax.set_yticks([100, 10, 1, 0.1, 0.01, 0.001], ["100%", "10%", "1%", "0.1%", "0.01%", "0.001%"])
@@ -181,7 +181,7 @@ def plot_latency(prefix):
         ax.set_xlim(25, d.index.max() * 1.2)
         finish(ax, "Share of operations slower than a given latency",
                {"replay": "Real Nasdaq order flow, 8 symbols", "mixed": "Synthetic mix with market, IOC, FOK and stop orders"}[wl]
-               + "; includes about 30 ns of timer overhead", "Latency, ns", "")
+               + "; timer overhead included", "Latency, ns", "")
         fig.tight_layout()
         fig.savefig(IMG / f"latency_{wl}.png")
         plt.close(fig)

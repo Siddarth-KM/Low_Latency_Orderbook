@@ -39,8 +39,8 @@ queued behind a prefetch, so its cache miss overlaps later work.
 **Every execution hit the best price** on both days, 2.35 million in total for the eight symbols. Two kinds of
 execution did not hit the front of the queue:
 
-- *Executions at a price other than the displayed one* (ITCH type `C`, about 91,000). Nearly all gave the
-  resting order a better price, two thirds of them exactly the midpoint. Displayed priority does not apply.
+- *Executions at a price other than the displayed one* (ITCH type `C`, about 91,000). On 9 December nearly
+  all gave the resting order a better price, two thirds of them exactly the midpoint. Displayed priority does not apply.
 - *Ordinary executions that skipped the queue* (7,497, or 0.33%). Every one filled an order that first appeared
   within 37 seconds of the 09:30 open, including orders that filled hours later. The pattern was found on
   9 December and then held for all 4,645 cases on 10 December. A plausible reading is that these orders
