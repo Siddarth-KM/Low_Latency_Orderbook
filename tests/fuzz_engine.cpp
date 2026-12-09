@@ -127,6 +127,15 @@ void run(const Regime& r, std::uint64_t ops, std::uint64_t seed) {
         if (const Slot s = store.ids.find(id)) p = store.pool[s].px;
       eng->modify(id, p, q);
       ref.modify(id, p, q);
+    } else if (k < c + 14) {
+      const std::size_t i = ids.empty() ? 0 : rng.below(std::uint32_t(ids.size()));
+      const OrderId id = ids.empty() ? 1 : ids[i];
+      const OrderId new_id = rng.below(1000) == 0 ? pick() : next_id++;
+      const Px p = price();
+      const Qty q = qty();
+      eng->replace(id, new_id, p, q);
+      ref.replace(id, new_id, p, q);
+      if (!ids.empty()) ids[i] = new_id;
     } else {
       const OrderId id = rng.below(3000) == 0 ? pick() : next_id++;
       const Qty q = qty();

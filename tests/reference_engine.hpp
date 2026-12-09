@@ -76,6 +76,20 @@ class Engine {
     sweep_stops();
   }
 
+  void replace(OrderId id, OrderId new_id, Px px, Qty qty) {
+    auto it = where_.find(id);
+    if (it == where_.end()) return reject(id, Side::Buy, px, qty, Reason::UnknownId);
+    const Where w = it->second;
+    if (!good_px(px)) return reject(new_id, w.side, px, qty, Reason::BadPrice);
+    if (!admit(new_id, w.side, px, qty)) return;
+    const Order o = take(id);
+    out(EventType::Cancel, id, 0, o.side, o.px, o.qty, Reason::User);
+    out(EventType::Accept, new_id, 0, o.side, px, qty);
+    if (w.is_stop) place_stop({new_id, w.side, px, qty});
+    else enter(new_id, w.side, px, qty, Tif::Day);
+    sweep_stops();
+  }
+
   using Book = std::map<Px, std::list<Order>>;
   const Book& bids() const { return book_[0]; }
   const Book& asks() const { return book_[1]; }

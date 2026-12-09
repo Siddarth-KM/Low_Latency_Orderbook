@@ -84,7 +84,7 @@ class BookBuilder {
       return;
     }
     if (OB_UNLIKELY(qty > o.qty)) ++stats_.over_execute;
-    store_.ids.erase(ref);
+    store_.ids.erase(ref, s);
     remove(s);
   }
   OB_INLINE void remove(ob::Slot s) noexcept {

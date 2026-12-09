@@ -72,7 +72,7 @@ Workload load_replay(const Options& o) {
   while (end < w.ops.size() && w.ops[end].phase != itch::kPost) ++end;
   if (o.ops) end = std::min(end, w.warm + std::size_t(o.ops));
   w.ops.resize(end);
-  w.capacity = 1'000'000;
+  w.capacity = 700'000;  // live orders peak near 613,000 on both sample days
   w.trusted_ids = true;  // ITCH order references are unique by specification
   return w;
 }
@@ -170,16 +170,14 @@ OB_INLINE void apply(Engine& e, const Op& op) noexcept {
     case Op::Limit: return e.limit(op.id, op.side, op.px, op.qty, op.tif);
     case Op::Cancel: return e.cancel(op.id);
     case Op::Modify: return e.modify(op.id, op.px, op.qty);
-    case Op::Replace:
-      e.cancel(op.id);
-      return e.limit(op.new_id, op.side, op.px, op.qty);
+    case Op::Replace: return e.replace(op.id, op.new_id, op.px, op.qty);
     case Op::Market: return e.market(op.id, op.side, op.qty, op.tif);
     case Op::Stop: return e.stop(op.id, op.side, op.px, op.qty);
   }
 }
 
 struct Rig {
-  Rig(const Workload& w, std::uint32_t hot_sets) : store(w.capacity, hot_sets), sink(12), engines(65536) {
+  Rig(const Workload& w, std::uint32_t hot_sets) : store(w.capacity, hot_sets), sink(10), engines(65536) {
     for (const Op& op : w.ops)
       if (!engines[op.symbol]) {
         EngineConfig c;
@@ -236,7 +234,7 @@ void timed_pass(const Workload& w, const Options& o, double ghz, RunResult& r) {
     std::uint64_t fills = 0;
     const std::uint64_t ev1 = rig.sink.count();
     if (ev1 - ev0 > 1)
-      for (std::uint64_t k = ev1 - ev0 > 4096 ? ev1 - 4096 : ev0; k < ev1; ++k) fills += rig.sink.at(k).type == EventType::Trade;
+      for (std::uint64_t k = ev1 - ev0 > 1024 ? ev1 - 1024 : ev0; k < ev1; ++k) fills += rig.sink.at(k).type == EventType::Trade;
     Class c = kAdd;
     if (op.type == Op::Cancel) c = kCancel;
     else if (op.type == Op::Modify) c = kReduce;

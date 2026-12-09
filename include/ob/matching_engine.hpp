@@ -25,7 +25,9 @@ namespace ob {
 // order references are. Each engine detects duplicates of its own orders only.
 struct OrderStore {
   explicit OrderStore(std::uint32_t max_orders, std::uint32_t hot_sets = IdMap::kDefaultHotSets)
-      : pool(max_orders), ids(max_orders, hot_sets) {}
+      : pool(max_orders), ids(pool, max_orders, hot_sets) {}
+  OrderStore(const OrderStore&) = delete;  // ids points at pool
+  OrderStore& operator=(const OrderStore&) = delete;
   void prefault() noexcept {
     pool.prefault();
     ids.prefault();
@@ -80,16 +82,7 @@ class MatchingEngine {
     emit(EventType::Accept, id, 0, side, trigger, qty);
     const Slot s = store_->pool.alloc();
     store_->pool[s] = Order{id, qty, trigger, kNil, kNil, owner, symbol_, side, Kind::Stop};
-    if (OB_UNLIKELY(triggered_by_last(side, trigger))) {
-      activate(s);
-      run_stops();
-      return;
-    }
-    if (OB_UNLIKELY(!push_stop(s))) {
-      store_->pool.free(s);
-      return emit(EventType::Cancel, id, 0, side, trigger, qty, Reason::Capacity);
-    }
-    remember(id, s);
+    place_stop(s);
   }
 
   OB_INLINE void cancel(OrderId id) noexcept {
@@ -98,7 +91,7 @@ class MatchingEngine {
     const Order& o = store_->pool[s];
     emit(EventType::Cancel, id, 0, o.side, o.px, o.qty, Reason::User);
     unlink(s);
-    store_->ids.erase(id);
+    store_->ids.erase(id, s);
     store_->pool.free(s);
   }
 
@@ -120,6 +113,28 @@ class MatchingEngine {
     if (OB_UNLIKELY(o.kind == Kind::Stop)) return requeue_stop(s);
     if (o.side == Side::Buy) requeue<Side::Buy>(s);
     else requeue<Side::Sell>(s);
+  }
+
+  // Cancels `id` and enters `new_id` on the same side and of the same kind, as one operation.
+  // Same events as a cancel followed by a new order, but the order keeps its pool slot. An
+  // invalid request is rejected under new_id and leaves the original order alone.
+  OB_INLINE void replace(OrderId id, OrderId new_id, Px px, Qty qty) noexcept {
+    const Slot s = lookup(id);
+    if (OB_UNLIKELY(s == kNil)) return reject(id, Side::Buy, px, qty, Reason::UnknownId);
+    Order& o = store_->pool[s];
+    if (OB_UNLIKELY(!valid_px(px))) return reject(new_id, o.side, px, qty, Reason::BadPrice);
+    if (OB_UNLIKELY(qty == 0 || qty > kMaxQty)) return reject(new_id, o.side, px, qty, Reason::BadQty);
+    if (OB_UNLIKELY(duplicate(new_id))) return reject(new_id, o.side, px, qty, Reason::DuplicateId);
+    emit(EventType::Cancel, id, 0, o.side, o.px, o.qty, Reason::User);
+    unlink(s);
+    store_->ids.erase(id, s);
+    emit(EventType::Accept, new_id, 0, o.side, px, qty);
+    o.id = new_id;
+    o.px = px;
+    o.qty = qty;
+    if (OB_UNLIKELY(o.kind == Kind::Stop)) return place_stop(s);
+    if (o.side == Side::Buy) reenter<Side::Buy>(s);
+    else reenter<Side::Sell>(s);
   }
 
   Px best_bid() const noexcept { return bids_.best(); }
@@ -173,12 +188,14 @@ class MatchingEngine {
   // Checks shared by every new order.
   OB_INLINE bool admit(OrderId id, Side side, Px px, Qty qty) noexcept {
     if (OB_UNLIKELY(qty == 0 || qty > kMaxQty)) return reject(id, side, px, qty, Reason::BadQty), false;
-    // An id above every id this engine has ever rested cannot be one of its live orders, so the
-    // usual case needs no lookup (which would be a guaranteed miss in every tier of the map).
-    if (OB_UNLIKELY(id <= max_id_) && (id == 0 || (!trusted_ids_ && store_->ids.find(id) != kNil)))
-      return reject(id, side, px, qty, Reason::DuplicateId), false;
+    if (OB_UNLIKELY(duplicate(id))) return reject(id, side, px, qty, Reason::DuplicateId), false;
     if (OB_UNLIKELY(store_->pool.full())) return reject(id, side, px, qty, Reason::Capacity), false;
     return true;
+  }
+  OB_INLINE bool duplicate(OrderId id) const noexcept {
+    // An id above every id this engine has ever rested cannot be one of its live orders, so the
+    // usual case needs no lookup (which would be a guaranteed miss in every tier of the map).
+    return OB_UNLIKELY(id <= max_id_) && (id == 0 || (!trusted_ids_ && store_->ids.find(id) != kNil));
   }
 
   OB_INLINE void remember(OrderId id, Slot s) noexcept {
@@ -239,7 +256,7 @@ class MatchingEngine {
       emit(EventType::Trade, taker, maker.id, S, px, maker.qty);
       qty -= maker.qty;
       book.pop_best_front();
-      store_->ids.erase(maker.id);
+      store_->ids.erase(maker.id, s);
       pool.free(s);
     } while (qty != 0 && crosses<S>(limit, book.best()));
     return qty;
@@ -252,7 +269,7 @@ class MatchingEngine {
     const bool crossing = crosses<S>(o.px, contra<S>().best());
     if (crossing) o.qty = match<S>(o.id, o.px, o.qty);
     if (o.qty == 0) {
-      store_->ids.erase(o.id);
+      store_->ids.erase(o.id, s);
       store_->pool.free(s);
     } else if (OB_UNLIKELY(!own<S>().push(s))) {
       drop(s);
@@ -260,10 +277,41 @@ class MatchingEngine {
     if (crossing) after_trades();
   }
 
+  // Second half of replace(): the order is in its slot but in neither a queue nor the id map.
+  template <Side S>
+  OB_INLINE void reenter(Slot s) noexcept {
+    Order& o = store_->pool[s];
+    const bool crossing = crosses<S>(o.px, contra<S>().best());
+    if (crossing) o.qty = match<S>(o.id, o.px, o.qty);
+    if (OB_UNLIKELY(o.qty == 0)) {
+      store_->pool.free(s);
+    } else if (OB_LIKELY(own<S>().push(s))) {
+      remember(o.id, s);
+    } else {
+      store_->pool.free(s);
+      emit(EventType::Cancel, o.id, 0, S, o.px, o.qty, Reason::Capacity);
+    }
+    if (crossing) after_trades();
+  }
+
+  // Rests or activates a stop that is in neither a queue nor the id map.
+  OB_INLINE void place_stop(Slot s) noexcept {
+    const Order& o = store_->pool[s];
+    if (OB_UNLIKELY(triggered_by_last(o.side, o.px))) {
+      activate(s);
+      run_stops();
+    } else if (OB_LIKELY(push_stop(s))) {
+      remember(o.id, s);
+    } else {
+      store_->pool.free(s);
+      emit(EventType::Cancel, o.id, 0, o.side, o.px, o.qty, Reason::Capacity);
+    }
+  }
+
   OB_NOINLINE void requeue_stop(Slot s) noexcept {
     const Order& o = store_->pool[s];
     if (triggered_by_last(o.side, o.px)) {
-      store_->ids.erase(o.id);
+      store_->ids.erase(o.id, s);
       activate(s);
       run_stops();
     } else if (!push_stop(s)) {
@@ -274,7 +322,7 @@ class MatchingEngine {
   OB_NOINLINE void drop(Slot s) noexcept {
     const Order& o = store_->pool[s];
     emit(EventType::Cancel, o.id, 0, o.side, o.px, o.qty, Reason::Capacity);
-    store_->ids.erase(o.id);
+    store_->ids.erase(o.id, s);
     store_->pool.free(s);
   }
 
@@ -325,7 +373,7 @@ class MatchingEngine {
   void take_front(L& stops) noexcept {
     const Slot s = stops.best_level().head;
     stops.pop_best_front();
-    store_->ids.erase(store_->pool[s].id);
+    store_->ids.erase(store_->pool[s].id, s);
     activate(s);
   }
 

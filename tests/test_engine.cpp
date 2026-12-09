@@ -136,6 +136,61 @@ TEST_F(EngineTest, ModifyIntoTheBookTrades) {
   expect({"R3 r5"});
 }
 
+TEST_F(EngineTest, ReplaceIsACancelPlusANewOrder) {
+  eng.limit(1, B, px(99), 10);
+  eng.limit(2, B, px(99), 10);
+  eng.limit(3, S, px(101), 4);
+  quiet();
+  eng.replace(1, 4, px(99), 5);  // smaller, yet it still goes to the back of the queue
+  expect({"C1 10 r1", "A4"});
+  eng.replace(2, 5, px(101), 6);  // crosses: trades, then the rest stays on the book
+  expect({"C2 10 r1", "A5", "T5x3 4@101"});
+  EXPECT_EQ(eng.best_bid(), px(101));
+  eng.cancel(5);
+  expect({"C5 2 r1"});
+  eng.cancel(1);
+  expect({"R1 r5"});
+  EXPECT_EQ(store.pool.live(), 1u);
+}
+
+TEST_F(EngineTest, ReplaceThatFillsCompletelyLeavesNothingBehind) {
+  eng.limit(1, B, px(99), 10);
+  eng.limit(2, S, px(101), 10);
+  quiet();
+  eng.replace(1, 3, px(101), 10);
+  expect({"C1 10 r1", "A3", "T3x2 10@101"});
+  EXPECT_EQ(store.pool.live(), 0u);
+  eng.cancel(3);
+  expect({"R3 r5"});
+}
+
+TEST_F(EngineTest, RejectedReplaceLeavesTheOriginalAlone) {
+  eng.limit(1, B, px(99), 10);
+  eng.limit(2, B, px(98), 10);
+  quiet();
+  eng.replace(9, 3, px(99), 5);
+  eng.replace(1, 3, 1234567, 5);
+  eng.replace(1, 3, px(99), 0);
+  eng.replace(1, 2, px(99), 5);
+  eng.replace(1, 1, px(99), 5);
+  expect({"R9 r5", "R3 r6", "R3 r7", "R2 r4", "R1 r4"});
+  EXPECT_EQ(eng.bids().find(px(99))->qty, 10u);
+}
+
+TEST_F(EngineTest, ReplacedStopStaysAStop) {
+  eng.limit(1, S, px(101), 5);
+  eng.stop(2, B, px(105), 5);
+  eng.stop(3, B, px(106), 5);
+  eng.limit(4, S, px(100), 1);
+  eng.market(5, B, 1);  // last trade 100
+  quiet();
+  eng.replace(2, 6, px(104), 3);
+  expect({"C2 5 r1", "A6"});
+  eng.replace(3, 7, px(100), 2);  // already through its trigger
+  expect({"C3 5 r1", "A7", "S7", "T7x1 2@101"});
+  EXPECT_EQ(store.pool.live(), 2u);
+}
+
 TEST_F(EngineTest, StopsTriggerAfterTheIncomingOrderCompletes) {
   eng.limit(1, S, px(100), 5);
   eng.limit(2, S, px(101), 5);

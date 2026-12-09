@@ -91,9 +91,13 @@ void bench_depth(std::uint32_t ticks) {
 // Insert, look up and erase through the hot tier, with a chained dependency to expose latency.
 template <SimdLevel L>
 double bench_map() {
-  TieredIdMap<L> m(200'000);
+  OrderPool pool(70'000);
+  TieredIdMap<L> m(pool, 200'000);
   constexpr int kLive = 15'000, kN = 1'000'000;
-  for (int i = 1; i <= kLive; ++i) m.insert(OrderId(i) * 8, Slot(i));
+  for (int i = 1; i <= kLive; ++i) {
+    pool[Slot(i)].id = OrderId(i) * 8;
+    m.insert(OrderId(i) * 8, Slot(i));
+  }
   std::uint64_t next = kLive + 1;
   return best_ns(kN, [&] {
     std::uint64_t chain = 0;
@@ -101,6 +105,7 @@ double bench_map() {
       const OrderId id = (next - 1 - ((mix(next) + (chain & 1)) % 1000)) * 8;
       chain += m.find(id);
       m.erase((next - kLive) * 8);
+      pool[Slot(next & 0xFFFF) + 1].id = next * 8;
       m.insert(next * 8, Slot(next & 0xFFFF) + 1);
       ++next;
     }

@@ -191,14 +191,14 @@ class EngineCheck {
     const Slot s = store.ids.find(m.ref);
     if (s == kNil) { ++unknown; return; }
     const Side side = store.pool[s].side;
-    y.engine.cancel(m.ref);
     if (would_cross(y, side, m.px)) {
       ++crossing_adds;
       record(Op::Cancel, m.locate, m.ref, 0, side, 0, 0);
+      y.engine.cancel(m.ref);
       return;
     }
     record(Op::Replace, m.locate, m.ref, m.new_ref, side, m.px, m.qty);
-    y.engine.limit(m.new_ref, side, m.px, m.qty);
+    y.engine.replace(m.ref, m.new_ref, m.px, m.qty);
   }
   void on(const HiddenTrade&) {}  // hidden liquidity never touches the displayed book
   void on(const Cross&) {}
