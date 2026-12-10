@@ -9,7 +9,8 @@
 | Prices outside the window | `std::map` | Stub quotes near $0 or $200,000 are common but almost never trade |
 | Next best price | Three-level bitmap | At most three bit-scan instructions, however wide the gap |
 | Orders | 32-byte nodes in a fixed pool, linked by index | No allocation, two orders per cache line, constant-time cancel |
-| Order id lookup | Small hot table in L2, large cold table behind it | See below |
+| Buy and sell sides | One ladder type; bid prices are stored negated | Both sides run the same instructions, so the side of an order needs no branch |
+| Order id lookup | Small hot table in L2, large cold table behind it, 16-bit tags | See below |
 | Output | Sink passed as a template parameter | No virtual calls |
 
 The window moves if a new best price falls outside it. That path is slow and may allocate, as may
@@ -17,13 +18,36 @@ storing a price outside the window; nothing else allocates after start-up.
 
 ### Order id lookup
 
-This was the decision that mattered most. A single hash table large enough for every live order takes
-33 MB. New ids landed on random lines of it, so nearly every insert went to DRAM, at 120 to 140 ns.
+This was the decision that mattered most, and it was made twice. A single hash table large enough for every
+live order took 33 MB. New ids landed on random lines of it, so nearly every insert went to DRAM, at 120 to 140 ns.
 
 Measured on 9 December 2025, order flow is very local: about 58% of operations act on an order among the
-last 10,000 inserted, and only 1.2% on one older than 50,000. New ids therefore go into a 512 KB table
-that fits in L2. When one of its sets is full, the oldest id moves to the large table. That move is
+last 10,000 inserted, and only 1.4% on one older than 50,000. New ids therefore go into a small table
+that fits in L2. When one of its sets is full, an entry moves to the large table. That move is
 queued behind a prefetch, so its cache miss overlaps later work.
+
+The second version shrank both tables. An entry is a 16-bit tag and a 32-bit pool slot, ten to a 64-byte line
+instead of five, and the full 64-bit id is not stored at all. A matching tag is confirmed by comparing the id
+held in the order itself, which the caller reads next anyway. The tag, the hot set and the cold line all come from
+one fingerprint of the id, so moving an entry between tiers never touches the order. The large table fell
+from 17 MB to 5 MB, and p99 on real flow from 170 to 140 ns. The price: a lookup that matches a tag but not the id
+costs a wasted read of one order, and every user of the table must keep the order in its slot while it is mapped.
+Tests force identical fingerprints to check that such collisions are resolved correctly.
+
+### Buy and sell sides
+
+A ladder keeps a key in which a lower value is always a better price: the price itself for asks and buy stops, the
+negation for bids and sell stops. The engine then needs one code path per operation instead of one per side, and the
+side of an order (close to a coin flip) never has to be predicted by a branch. This cut the mean cost per operation
+by about 5%.
+
+### Replace
+
+`replace(id, new_id, price, qty)` is a cancel and a new order as one operation. It emits the same events, loses
+queue priority, and may trade like any new order, but it reuses the order's pool slot and starts loading the new
+id's table line and the price levels before the old order has been read. Replacements were a quarter of all
+operations on real flow. The differential fuzzer checks that `replace` produces exactly the events of a cancel
+followed by a new order on the reference engine.
 
 ### Rules
 
@@ -33,6 +57,7 @@ queued behind a prefetch, so its cache miss overlaps later work.
 - Stops trigger on trade prices, after the incoming order has finished. Every price it printed counts, not
   just the last. Triggered stops run one at a time, and any they set off queue behind them.
 - Engines that share an order store need ids that are unique across all of them, as ITCH references are.
+- `replace` rejects a bad price, a bad quantity or a duplicate new id under the *new* id and leaves the original order untouched.
 
 ## Checks against real data
 

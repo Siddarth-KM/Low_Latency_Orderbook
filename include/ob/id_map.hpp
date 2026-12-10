@@ -19,7 +19,8 @@ namespace ob {
 
 enum class SimdLevel { Scalar, Avx2, Avx512 };
 
-// Defaults follow bench_simd on Zen 5 (see docs/BENCHMARKS.md), not the widest vector on offer.
+// Defaults follow bench_simd on Zen 5 (see docs/BENCHMARKS.md). Tag matching ties across all three
+// versions; the vector compare is used because it replaces a ten-step loop with one instruction.
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
 inline constexpr SimdLevel kMapSimd = SimdLevel::Avx512;
 #elif defined(__AVX2__)
@@ -27,8 +28,9 @@ inline constexpr SimdLevel kMapSimd = SimdLevel::Avx2;
 #else
 inline constexpr SimdLevel kMapSimd = SimdLevel::Scalar;
 #endif
-// Level quantity sums: AVX2 beats scalar by up to 1.7x. AVX-512 is slower than AVX2 because
-// 64-byte loads that start on an arbitrary 16-byte level usually straddle two cache lines.
+// Level quantity sums: AVX2 beats scalar by up to 1.5x. AVX-512 is no faster, and slower on deep FOK
+// checks, probably because 64-byte loads that start on an arbitrary 16-byte level usually straddle
+// two cache lines.
 #if defined(__AVX2__)
 inline constexpr SimdLevel kSumSimd = SimdLevel::Avx2;
 #else
